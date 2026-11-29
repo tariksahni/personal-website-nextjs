@@ -3,19 +3,25 @@
 //   {uid}/me/photo2.jpg               owner Photo 2 (optional)
 //   {uid}/tryons/{key}.png            generated look
 //   {uid}/tryons/{key}.error.json     last failure message
-//   {uid}/tryons/{key}.pending.json   generation in progress
+//   {uid}/tryons/{key}.pending.json   generation in progress (stage: generating | verifying | regenerating)
+//   {uid}/tryons/{key}.candidate.png  first image while it is reviewed (server-side working file)
+//   {uid}/tryons/{key}.meta.json      { verified: pass|failed|retried|unverified, issues }
+//   {uid}/me/body.json                { text, updatedAt } "how my body should look in try-ons" (top-priority rule)
 // key must match netlify/functions/_lib/tryon.js → tryOnKey(). Photo 2 keys end in "-p2".
 // (Photo 1 keys are the plain hash, so looks created before Photo 2 existed still resolve.)
 import { supabase } from 'Lib/supabase'
 import { callFn, ApiError } from './api'
-import { BUCKET, getOwnerId } from './data'
+import { BUCKET, getOwnerId, getSignedUrls } from './data'
 
 const PHOTO_FILES = { 1: 'photo.jpg', 2: 'photo2.jpg' }
 export const PHOTO_SLOTS = [1, 2]
 const URL_TTL = 3600
 const POLL_MS = 4000
-const POLL_MAX_MS = 5 * 60 * 1000 // high quality can take a few minutes
-const PENDING_STALE_MS = 10 * 60 * 1000
+const POLL_MAX_MS = 6 * 60 * 1000 // generate + review + one corrected retry can take a few minutes
+const PENDING_STALE_MS = 15 * 60 * 1000
+const BODY_FILE = 'body.json'
+export const MAX_BODY_NOTE = 1000
+const LOOK_PNG_RE = /^(?:[0-9a-f]{32}(?:-p2)?)\.png$/ // final looks only (not *.candidate.png / test-*)
 
 function bucket() {
   return supabase.storage.from(BUCKET)
@@ -92,6 +98,143 @@ export async function deleteOwnerPhoto(photo = 1) {
   if (error) throw fail(error, 'Could not delete your photo.')
 }
 
+// ---------------------------------------------------------------- body note
+
+/** { text, updatedAt } — the owner's "how my body should look in try-ons" note ('' when not set). */
+export async function getBodyNote() {
+  const uid = await getOwnerId()
+  const { data: list, error: listError } = await bucket().list(`${uid}/me`, { search: 'body', limit: 10 })
+  if (listError) throw fail(listError, 'Could not load your body note.')
+  if (!(list || []).some((o) => o.name === BODY_FILE)) return { text: '', updatedAt: null }
+  const { data, error } = await bucket().download(`${uid}/me/${BODY_FILE}`)
+  if (error || !data) throw fail(error, 'Could not load your body note.')
+  try {
+    const json = JSON.parse(await data.text())
+    return { text: typeof json.text === 'string' ? json.text : '', updatedAt: json.updatedAt || null }
+  } catch (e) {
+    return { text: '', updatedAt: null }
+  }
+}
+
+/** Saves (or, when empty, removes) {uid}/me/body.json. Used verbatim as the top-priority try-on rule. */
+export async function saveBodyNote(text) {
+  const uid = await getOwnerId()
+  const path = `${uid}/me/${BODY_FILE}`
+  const clean = String(text || '').trim().slice(0, MAX_BODY_NOTE)
+  if (!clean) {
+    const { error } = await bucket().remove([path])
+    if (error) throw fail(error, 'Could not save your body note.')
+    return { text: '', updatedAt: null }
+  }
+  const updatedAt = new Date().toISOString()
+  const blob = new Blob([JSON.stringify({ text: clean, updatedAt })], { type: 'application/json' })
+  const { error } = await bucket().upload(path, blob, { contentType: 'application/json', cacheControl: '0', upsert: true })
+  if (error) throw fail(error, 'Could not save your body note.')
+  return { text: clean, updatedAt }
+}
+
+// ---------------------------------------------------------------- garment colour sampling
+
+const SAMPLE_PX = 160
+const IMAGE_TIMEOUT_MS = 8000
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    const timer = setTimeout(() => reject(new Error('timeout')), IMAGE_TIMEOUT_MS)
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      clearTimeout(timer)
+      resolve(img)
+    }
+    img.onerror = () => {
+      clearTimeout(timer)
+      reject(new Error('load failed'))
+    }
+    img.src = url
+  })
+}
+
+function median(values) {
+  const sorted = values.slice().sort((a, b) => a - b)
+  return sorted[sorted.length >> 1]
+}
+
+const toHex = (rgb) => `#${rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`
+
+/**
+ * Robust dominant colour of a garment photo: per-channel median of the central 50% region, after
+ * dropping pixels close to the background (estimated as the median colour of the image border).
+ * Throws on a CORS-tainted canvas (caller skips the hint).
+ */
+export function dominantHex(img) {
+  const scale = Math.min(1, SAMPLE_PX / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height))
+  const w = Math.max(1, Math.round((img.naturalWidth || img.width) * scale))
+  const h = Math.max(1, Math.round((img.naturalHeight || img.height) * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(img, 0, 0, w, h)
+  const { data } = ctx.getImageData(0, 0, w, h) // SecurityError if tainted
+  const px = (x, y) => {
+    const i = (y * w + x) * 4
+    return [data[i], data[i + 1], data[i + 2], data[i + 3]]
+  }
+
+  const ring = Math.max(1, Math.round(Math.min(w, h) * 0.04))
+  const border = [[], [], []]
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      if (x >= ring && x < w - ring && y >= ring && y < h - ring) continue
+      const p = px(x, y)
+      for (let c = 0; c < 3; c += 1) border[c].push(p[c])
+    }
+  }
+  const bg = border.map(median)
+
+  const central = []
+  for (let y = Math.floor(h / 4); y < Math.ceil((h * 3) / 4); y += 1) {
+    for (let x = Math.floor(w / 4); x < Math.ceil((w * 3) / 4); x += 1) {
+      const p = px(x, y)
+      if (p[3] > 200) central.push(p)
+    }
+  }
+  if (!central.length) return null
+  const far = central.filter((p) => Math.hypot(p[0] - bg[0], p[1] - bg[1], p[2] - bg[2]) > 40)
+  // Garment fills the frame or matches the background: use the whole centre.
+  const pick = far.length >= central.length * 0.1 ? far : central
+  return toHex([0, 1, 2].map((c) => median(pick.map((p) => p[c]))))
+}
+
+/** { itemId: '#rrggbb' } sampled from each item's photo. Never throws (CORS / load errors → item skipped). */
+export async function sampleColorHints(itemIds) {
+  try {
+    if (typeof document === 'undefined') return {}
+    const ids = Array.from(new Set((itemIds || []).map((x) => String(x).trim().toLowerCase())))
+    if (!ids.length) return {}
+    const { data: rows, error } = await supabase.from('wardrobe_items').select('id,image_path').in('id', ids)
+    if (error || !rows) return {}
+    const urls = await getSignedUrls(rows.map((r) => r.image_path))
+    const out = {}
+    await Promise.all(
+      rows.map(async (r) => {
+        try {
+          const url = urls[r.image_path]
+          if (!url) return
+          const hex = dominantHex(await loadImage(url))
+          if (hex && /^#[0-9a-f]{6}$/.test(hex)) out[String(r.id).toLowerCase()] = hex
+        } catch (e) {
+          // tainted canvas / load failure: no hint for this item
+        }
+      })
+    )
+    return out
+  } catch (e) {
+    return {}
+  }
+}
+
 // ---------------------------------------------------------------- looks
 
 /** Status of one look: { png, error, pending } (storage objects or null). */
@@ -122,8 +265,21 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-/** Polls wardrobe-tryon-status every 4s (up to ~5 min) until the look is done or failed. */
-async function pollStatus(key, isCancelled) {
+/** Short user-facing text for a server stage: "Generating…", "Checking it matches you…", "Fixing: belly shape, colour…". */
+export function stageText(stage, issues) {
+  if (stage === 'verifying') return 'Checking it matches you…'
+  if (stage === 'regenerating') {
+    const areas = (issues || [])
+      .map((x) => String(x).split(':')[0].trim().toLowerCase())
+      .filter((x) => x && x.length <= 30)
+    const list = Array.from(new Set(areas)).slice(0, 3).join(', ')
+    return list ? `Fixing: ${list}…` : 'Fixing a few details…'
+  }
+  return 'Generating…'
+}
+
+/** Polls wardrobe-tryon-status every 4s (up to ~6 min) until the look is done or failed. */
+async function pollStatus(key, isCancelled, onStage) {
   const uid = await getOwnerId()
   const deadline = Date.now() + POLL_MAX_MS
   let transientErrors = 0
@@ -148,21 +304,25 @@ async function pollStatus(key, isCancelled) {
     }
     if (res.status === 'error') throw new Error(res.error || 'Generating the look failed.')
     if (res.status === 'none') throw new Error('The generation was lost. Please try again.')
+    if (res.status === 'pending' && onStage) onStage(res.stage || 'generating', res.issues || [])
   }
-  throw new Error('Still not ready after 5 minutes. Check "My looks" in the Me tab later, or try again.')
+  throw new Error('Still not ready after 6 minutes. Reopen this outfit\'s try-on later to pick it up, or try again.')
 }
 
 /**
  * Starts a try-on via wardrobe-tryon-start (OpenAI background response), then polls
  * wardrobe-tryon-status. With resumeOnly it just resumes polling an in-flight generation.
  */
-export async function generateLook({ itemIds, outfitName, photo = 1, isCancelled, resumeOnly = false }) {
+export async function generateLook({ itemIds, outfitName, photo = 1, isCancelled, resumeOnly = false, onStage }) {
   const slot = slotOf(photo)
   const key = await tryOnKey(itemIds, slot)
   if (!resumeOnly) {
-    await callFn('wardrobe-tryon-start', { itemIds, outfitName, key, photo: slot }, { timeoutMs: 30000 })
+    // Re-sampled on every start (incl. Regenerate); not part of the cache key.
+    const colorHints = await sampleColorHints(itemIds)
+    await callFn('wardrobe-tryon-start', { itemIds, outfitName, key, photo: slot, colorHints }, { timeoutMs: 30000 })
+    if (onStage) onStage('generating', [])
   }
-  return pollStatus(key, isCancelled)
+  return pollStatus(key, isCancelled, onStage)
 }
 
 // TEMP: test image button — remove after dashboard check
@@ -179,7 +339,7 @@ export async function listLooks() {
     sortBy: { column: 'updated_at', order: 'desc' },
   })
   if (error) throw fail(error, 'Could not load your looks.')
-  const pngs = (data || []).filter((o) => /\.png$/.test(o.name) && !/^test-/.test(o.name))
+  const pngs = (data || []).filter((o) => LOOK_PNG_RE.test(o.name))
   if (pngs.length === 0) return []
   const paths = pngs.map((o) => `${uid}/tryons/${o.name}`)
   const { data: urls, error: urlError } = await bucket().createSignedUrls(paths, URL_TTL)
@@ -200,7 +360,13 @@ export async function listLooks() {
 export async function deleteLook(key) {
   const uid = await getOwnerId()
   const dir = `${uid}/tryons/${key}`
-  const { error } = await bucket().remove([`${dir}.png`, `${dir}.error.json`, `${dir}.pending.json`])
+  const { error } = await bucket().remove([
+    `${dir}.png`,
+    `${dir}.error.json`,
+    `${dir}.pending.json`,
+    `${dir}.meta.json`,
+    `${dir}.candidate.png`,
+  ])
   if (error) throw fail(error, 'Could not delete the look.')
 }
 

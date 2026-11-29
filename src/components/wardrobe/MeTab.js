@@ -2,11 +2,86 @@ import { useEffect, useRef, useState } from 'react'
 import { resizeImage } from 'Lib/wardrobe/image'
 import { callFn } from 'Lib/wardrobe/api'
 import { getProfile, saveProfile } from 'Lib/wardrobe/data'
+import { MAX_BODY_NOTE, getBodyNote, saveBodyNote } from 'Lib/wardrobe/tryon'
 import TryOnPhoto from './TryOnPhoto'
 import MyLooks from './MyLooks'
 // TEMP: test image button — remove after dashboard check
 import TestImage from './TestImage'
 import { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, INPUT, LABEL, CARD, Spinner, ErrorBanner, SectionTitle } from './ui'
+
+// Dark text on white, set inline so global/iOS autofill styles can't make it invisible.
+const INPUT_STYLE = { color: '#1c1917', WebkitTextFillColor: '#1c1917', backgroundColor: '#fff' }
+
+/** "How my body should look in try-ons" — saved to {ownerId}/me/body.json, used verbatim as the top try-on rule. */
+function BodyNote() {
+  const [text, setText] = useState('')
+  const [saved, setSaved] = useState('')
+  const [status, setStatus] = useState('loading') // loading | ready | saving | error
+  const [error, setError] = useState(null)
+  const [flash, setFlash] = useState(null)
+
+  useEffect(() => {
+    let cancelled = false
+    getBodyNote()
+      .then((n) => {
+        if (cancelled) return
+        setText(n.text)
+        setSaved(n.text)
+        setStatus('ready')
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setError(e.message)
+        setStatus('error')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const save = async () => {
+    setStatus('saving')
+    setError(null)
+    setFlash(null)
+    try {
+      const n = await saveBodyNote(text)
+      setText(n.text)
+      setSaved(n.text)
+      setFlash(n.text ? 'Saved. Every new try-on will follow this.' : 'Cleared.')
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setStatus('ready')
+    }
+  }
+
+  const dirty = text.trim() !== saved.trim()
+  return (
+    <section>
+      <label className={LABEL} htmlFor="wd-body-note">
+        How my body should look in try-ons
+      </label>
+      <textarea
+        id="wd-body-note"
+        rows={3}
+        value={text}
+        maxLength={MAX_BODY_NOTE}
+        disabled={status === 'loading'}
+        onChange={(e) => setText(e.target.value)}
+        placeholder="e.g. I have a belly — my stomach is not flat. Keep my body exactly as in my photo."
+        className={`${INPUT} tw-resize-none`}
+        style={INPUT_STYLE}
+      />
+      <p className="tw-mt-1 tw-text-xs tw-text-stone-500">Sent with every try-on as the top-priority rule, word for word.</p>
+      {error && <p className="tw-mt-1 tw-text-sm tw-text-rose-700">{error}</p>}
+      {flash && <p className="tw-mt-1 tw-text-sm tw-text-emerald-700">{flash}</p>}
+      <button type="button" onClick={save} disabled={status !== 'ready' || !dirty} className={`${BTN_SECONDARY} tw-w-full tw-mt-2`}>
+        {status === 'saving' ? <Spinner className="tw-w-4 tw-h-4" /> : null}
+        {status === 'saving' ? 'Saving…' : dirty ? 'Save' : 'Saved'}
+      </button>
+    </section>
+  )
+}
 
 export default function MeTab() {
   const [loading, setLoading] = useState(true)
@@ -102,6 +177,8 @@ export default function MeTab() {
   return (
     <div className="tw-space-y-8">
       <TryOnPhoto />
+
+      <BodyNote />
 
       <section>
         <SectionTitle>About you</SectionTitle>

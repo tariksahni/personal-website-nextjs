@@ -8,23 +8,39 @@
 // Storage protocol (private "wardrobe" bucket, all as the USER so RLS applies):
 //   {uid}/me/photo.jpg               owner Photo 1 (uploaded by the client)
 //   {uid}/me/photo2.jpg              owner Photo 2 (optional, e.g. with specs instead of sunglasses)
-//   {uid}/tryons/{key}.pending.json  { responseId, startedAt, mode, photo } while OpenAI is working
+//   {uid}/me/body.json               { text, updatedAt } owner's "how my body should look" note (top-priority rule)
+//   {uid}/tryons/{key}.pending.json  { responseId, startedAt, mode, photo, stage, prompt, tool, photoPath, garments,
+//                                      bodyNote, retried, issues } while OpenAI is working
+//   {uid}/tryons/{key}.candidate.png first image while it is being verified (removed when finished)
 //   {uid}/tryons/{key}.png           result (upsert)
+//   {uid}/tryons/{key}.meta.json     { verified: pass|failed|retried|unverified, issues, at }
 //   {uid}/tryons/{key}.error.json    { error, code, at } on failure (removed on start / success)
+//
+// Stages (pending.stage): generating → verifying → done (pass)
+//                                     → regenerating (ONE retry with the reviewer's corrections) → done
+// Every step is one short OpenAI call (create / GET / DELETE) so each status call stays well under 10s.
+// TRYON_VERIFY=off disables verification. Test mode never verifies.
 // key = first 32 hex chars of sha256(sorted unique lower-case item ids joined by ","), or "test-<ms>".
 // Photo 2 looks use the same hash + "-p2" (Photo 1 keys are unchanged, so existing looks still resolve).
 const crypto = require('crypto')
 const { HttpError } = require('./http')
 const { storageClient } = require('./storage')
+const { stylistModel, outputOf, parseJson } = require('./jobs')
 
 const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses'
-// Verified 2026-10-18 (OpenAI image_generation tool guide): gpt-4.1 is a supported mainline model.
-const DEFAULT_TRYON_MODEL = 'gpt-4.1'
-// gpt-image-2 always processes inputs at high fidelity (input_fidelity must be omitted for it).
-const DEFAULT_IMAGE_MODEL = 'gpt-image-2'
-const DEFAULT_QUALITY = 'high' // quality first; OPENAI_IMAGE_QUALITY overrides (test mode stays low)
+// Mainline model: OPENAI_TRYON_MODEL, else the stylist's model (OPENAI_STYLIST_MODEL / jobs.DEFAULT_MODEL,
+// gpt-6-astra — listed as a supported mainline model in the image_generation tool guide, verified 2026-11-30).
+// The same model reviews the result (vision + structured output).
+// Image model verified 2026-11-30 (developers.openai.com/api/docs/models/gpt-image-2.5-sunburst):
+// "Our most capable model for image generation and editing" — "for workflows where editing precision matters
+// most"; listed in the image_generation tool guide. (gpt-image-2.6-* is Image API only, not the Responses tool.)
+// gpt-image-2+ always process inputs at high fidelity (input_fidelity must be omitted).
+const DEFAULT_IMAGE_MODEL = 'gpt-image-2.5-sunburst'
 const MAX_ITEMS = 6
-const PENDING_FRESH_MS = 10 * 60 * 1000
+const PENDING_FRESH_MS = 15 * 60 * 1000
+const HEX_RE = /^#[0-9a-f]{6}$/i
+const MAX_BODY_NOTE = 1000
+const MAX_ISSUES = 6
 const OPENAI_TIMEOUT_MS = 6000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const KEY_RE = /^(?:[0-9a-f]{32}(?:-p2)?|test-\d{10,16})$/
@@ -32,6 +48,28 @@ const PHOTO_FILES = { 1: 'photo.jpg', 2: 'photo2.jpg' }
 const CATEGORY_ORDER = ['top', 'outerwear', 'bottom', 'shoes', 'accessory']
 const TEST_PROMPT =
   'Generate a flat-lay product photo of a folded navy oxford shirt, beige chinos and white sneakers on a light wooden surface, soft daylight.'
+
+function tryonModel() {
+  return (process.env.OPENAI_TRYON_MODEL || '').trim() || stylistModel()
+}
+
+function imageModel() {
+  return (process.env.OPENAI_IMAGE_MODEL || '').trim() || DEFAULT_IMAGE_MODEL
+}
+
+// Quality first: Sunburst/Flare (2.5+) accept xhigh|max; earlier GPT Image models top out at high.
+function defaultQuality(model) {
+  return /^gpt-image-(2\.[5-9]|[3-9])/.test(model) ? 'xhigh' : 'high'
+}
+
+function verifyEnabled() {
+  return !/^(off|false|0|no)$/i.test((process.env.TRYON_VERIFY || '').trim())
+}
+
+// Reasoning effort for the reviewer (reasoning models only).
+function verifyReasoning(model) {
+  return /^(gpt-5|gpt-6|gpt-7|o\d)/i.test(model) ? { effort: 'high' } : null
+}
 
 function normaliseIds(ids) {
   return Array.from(new Set((ids || []).map((x) => String(x).trim().toLowerCase()))).sort()
@@ -123,26 +161,92 @@ function mustKeep(item) {
   return rules.length ? ` MUST KEEP: ${rules.join(' ')}` : ''
 }
 
-function buildPrompt(items) {
-  const lines = items.map((it, i) => `Image ${i + 2}: ${describe(it)}.${mustKeep(it)}`)
+/** "navy (#2c3550 sampled from the photo)" style colour line for one garment. */
+function colourLine(item, hex) {
+  const names = (item.colors || []).filter((c) => c && String(c).trim()).join(' / ')
+  const sampled = hex ? `${hex} sampled from the photo` : ''
+  const what = names && sampled ? `${names} (${sampled})` : names || (sampled ? `${hex} (sampled from the photo)` : 'exactly as in its photo')
+  return ` Exact colour: ${what} — do not lighten, darken, saturate or shift hue.`
+}
+
+const BODY_FIDELITY =
+  "RULE 1 — BODY FIDELITY (the most important rule): fit the garments to the person's ACTUAL body exactly as it is in image 1 — " +
+  'the same belly / stomach projection, chest, waist, hips, shoulders, weight and overall silhouette. Never slim, flatten, tone, ' +
+  'tighten or idealise the body: the stomach must not look flatter, the waist not narrower and the body not leaner than in image 1. ' +
+  'The garment images are flat-lay / hanger product references for DESIGN AND COLOUR ONLY — never borrow their shape, their drape ' +
+  'or the body of any model wearing them. The new top drapes over the real stomach with the same forward projection as in image 1, ' +
+  'so the belly stays clearly visible in the silhouette (front and side outline), with fabric falling from the chest over the stomach.'
+
+const COLOUR_FIDELITY =
+  "RULE 2 — COLOUR FIDELITY: reproduce each garment's exact colour and shade from its own photo, using the colour names and sampled " +
+  'hex codes above. Do not lighten, darken, saturate, desaturate or shift the hue, and do not let the lighting of image 1 recolour ' +
+  'the garments beyond natural shading and folds.'
+
+/**
+ * Image-edit prompt. opts.bodyNote (owner's own words, verbatim) goes first as the top-priority rule;
+ * opts.colorHints = { itemId: '#rrggbb' } sampled on the client from the garment photos.
+ */
+function buildPrompt(items, opts = {}) {
+  const hints = opts.colorHints || {}
+  const bodyNote = typeof opts.bodyNote === 'string' ? opts.bodyNote.trim() : ''
+  const lines = items.map(
+    (it, i) => `Image ${i + 2}: ${describe(it)}.${colourLine(it, hints[String(it.id || '').toLowerCase()])}${mustKeep(it)}`
+  )
   const cats = Array.from(new Set(items.map((it) => it.category).filter(Boolean)))
   return [
+    bodyNote
+      ? `TOP-PRIORITY RULE from the person in image 1 (overrides everything below), in their own words: "${bodyNote}"`
+      : null,
+    BODY_FIDELITY,
     `Edit image 1: replace only the person's clothing with the garments shown in the other images (${cats.join(', ') || 'garments'} as given); keep everything else identical.`,
     'Image 1 is the base photo to edit. Keep the same person exactly: face, facial features, expression, hair, skin tone, body shape and proportions.',
     'Keep the original pose, background, lighting, framing, crop and camera angle unchanged.',
     'Keep eyewear exactly as in image 1 — if the person wears glasses/specs keep the same frames; if sunglasses keep sunglasses; if none, add none. Do not add, remove or change glasses, watches, jewellery or headwear unless they are one of the listed garments.',
-    'Dress the person in exactly these garments, faithfully matching their colour, pattern, fabric, cut and details, fitted naturally to the body with realistic drape, folds and shadows:',
+    'Dress the person in exactly these garments, faithfully matching their colour, pattern, fabric, cut and details, fitted to the real body from image 1 with realistic drape, folds and shadows:',
     ...lines,
-    'Wear every top UNTUCKED: the shirt / t-shirt / kurta hem hangs loose and naturally over the waistband of the bottoms — never tucked in, not half-tucked. Tops sit with a relaxed, comfortable fit through the stomach and waist (not tight or clinging), draping naturally over the midsection.',
-    "Keep the person's real body shape, weight and stomach exactly as in image 1 — do not slim, flatten or reshape the body.",
+    COLOUR_FIDELITY,
+    'Wear every top UNTUCKED: the shirt / t-shirt / kurta hem hangs loose and naturally over the waistband of the bottoms — never tucked in, not half-tucked. Tops sit with a relaxed, true-to-body fit through the stomach and waist (not tight or clinging, and never hiding or flattening the stomach), draping naturally over the midsection.',
     "Reproduce each garment's construction exactly from its image and the MUST KEEP notes: collar or neckline type, sleeve length, closures, pockets, and whether the bottom is jeans, chinos or trousers. Never substitute a standard shirt collar or generic pants.",
     'Any clothing category not listed above stays exactly as it is in image 1. Do not add, remove or restyle anything else. Photorealistic result, no text or watermarks.',
-  ].join('\n')
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 const INSTRUCTIONS =
-  'You are a virtual try-on photo editor. Call the image_generation tool exactly once, passing the user instructions through faithfully. ' +
+  'You are a virtual try-on photo editor. Call the image_generation tool exactly once. ' +
+  "Pass the user's text to the image_generation tool VERBATIM as the prompt; do not summarise, shorten or rephrase it, and do not add or drop anything. " +
   'When input images are given, edit the FIRST image (the person) and use the others only as garment references. Do not reply with text.'
+
+const VERIFY_INSTRUCTIONS =
+  'You are a strict quality reviewer for virtual try-on images. You compare a GENERATED image with the ORIGINAL photo of the ' +
+  'person and with the product photo of each garment, and report only real, visible problems. Answer with the JSON schema only.'
+
+function verifyPrompt(pending) {
+  const rule = pending.bodyNote ? `\nThe person's own top-priority rule: "${pending.bodyNote}" — fail if it is not respected.` : ''
+  return [
+    'Check the GENERATED try-on image (last image) against the ORIGINAL photo (first image) and the garment photos in between.',
+    'Set pass=false if ANY of these is clearly wrong:',
+    '1. Body / belly fidelity: body shape, weight, belly / stomach projection, chest, waist and silhouette must match the ORIGINAL. Fail if the stomach looks flatter, the waist narrower or the body slimmer / more toned than in the original.',
+    '2. Face / identity: same person, face, hair, skin tone and expression.',
+    '3. Garment colours: each garment colour and shade must match its photo (and the sampled hex if given). Fail on visibly lighter, darker, more / less saturated or hue-shifted colours.',
+    '4. Construction: collar / neckline type, sleeve length and details of tops; bottom type (jeans vs chinos vs trousers vs shorts) and fit.',
+    '5. Tops are worn untucked (hem hanging over the waistband).',
+    '6. Eyewear is the same as in the original (same glasses / sunglasses / none).' + rule,
+    'Ignore small differences in folds, lighting, background details or image sharpness.',
+    `issues: at most ${MAX_ISSUES} short, specific corrections for an image editor, each formatted "<area>: <fix>" where area is 1–3 words, e.g. "belly shape: restore the stomach projection from the original photo — do not flatten it" or "shirt colour: make the shirt the exact navy of its photo (#2c3550), it is too light". Empty array when pass is true.`,
+  ].join('\n')
+}
+
+const VERIFY_SCHEMA = {
+  type: 'object',
+  properties: {
+    pass: { type: 'boolean' },
+    issues: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['pass', 'issues'],
+  additionalProperties: false,
+}
 
 const SAFETY_MSG = "OpenAI's safety system blocked this try-on. Try a different photo of yourself or different garments."
 
@@ -223,8 +327,19 @@ function requireOpenAIKey() {
   }
 }
 
+/** { itemId: '#rrggbb' } → only valid hex values for requested ids (lower-cased). */
+function parseColorHints(raw, ids) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [k, v] of Object.entries(raw)) {
+    const id = String(k).trim().toLowerCase()
+    if (ids.includes(id) && typeof v === 'string' && HEX_RE.test(v.trim())) out[id] = v.trim().toLowerCase()
+  }
+  return out
+}
+
 function validateStartBody(body) {
-  if (body.mode === 'test') return { mode: 'test', ids: [], key: `test-${Date.now()}`, photo: 1 }
+  if (body.mode === 'test') return { mode: 'test', ids: [], key: `test-${Date.now()}`, photo: 1, colorHints: {} }
   const photo = parsePhoto(body.photo)
   const raw = Array.isArray(body.itemIds) ? body.itemIds : null
   if (!raw || raw.length === 0) throw new HttpError(400, 'Pick at least one item to try on.')
@@ -233,7 +348,7 @@ function validateStartBody(body) {
   if (!ids.every((id) => UUID_RE.test(id))) throw new HttpError(400, 'itemIds must be item UUIDs.')
   const key = tryOnKey(ids, photo)
   if (typeof body.key !== 'string' || body.key.toLowerCase() !== key) throw new HttpError(400, 'Invalid try-on key.')
-  return { mode: 'tryon', ids, key, photo }
+  return { mode: 'tryon', ids, key, photo, colorHints: parseColorHints(body.colorHints, ids) }
 }
 
 async function loadItems({ supabaseUrl, anonKey, token }, ids) {
@@ -259,7 +374,14 @@ async function loadItems({ supabaseUrl, anonKey, token }, ids) {
 const dataUrl = (buf, type = 'image/jpeg') => `data:${type};base64,${buf.toString('base64')}`
 const paths = (uid, key) => {
   const dir = `${uid}/tryons`
-  return { dir, png: `${dir}/${key}.png`, err: `${dir}/${key}.error.json`, pending: `${dir}/${key}.pending.json` }
+  return {
+    dir,
+    png: `${dir}/${key}.png`,
+    err: `${dir}/${key}.error.json`,
+    pending: `${dir}/${key}.pending.json`,
+    candidate: `${dir}/${key}.candidate.png`,
+    meta: `${dir}/${key}.meta.json`,
+  }
 }
 const stamp = (o) => Date.parse((o && (o.updated_at || o.created_at)) || '') || 0
 
@@ -271,10 +393,70 @@ async function saveError(store, p, code, message) {
   }
 }
 
-/** POST body { itemIds, outfitName?, key, photo?: 1|2 } or { mode: 'test' } → { status: 'pending', key, responseId } */
+/** The owner's "how my body should look in try-ons" note ({ownerId}/me/body.json), or ''. Never throws. */
+async function loadBodyNote(store, uid) {
+  try {
+    const buf = await store.download(`${uid}/me/body.json`)
+    if (!buf) return ''
+    const data = JSON.parse(buf.toString('utf8'))
+    return data && typeof data.text === 'string' ? data.text.trim().slice(0, MAX_BODY_NOTE) : ''
+  } catch (e) {
+    return ''
+  }
+}
+
+/** POST /v1/responses → response id. Maps errors (and saves them to the look's error file when `p` given). */
+async function createResponse(request, label, store, p) {
+  const res = await openai('POST', '', request)
+  if (!res.ok) {
+    const mapped = mapOpenAIError(res.status, await readErr(res), label)
+    console.error(`[wardrobe] openai create response -> ${res.status} (${mapped.code})`)
+    if (store && p) await saveError(store, p, mapped.code, mapped.message)
+    throw new TryOnError(mapped.status, mapped.code, mapped.message)
+  }
+  const created = await res.json()
+  if (!created || !created.id) throw new TryOnError(502, 'empty', 'OpenAI did not accept the request. Please try again.')
+  return created.id
+}
+
+async function cancelAndDelete(id) {
+  try {
+    await openai('POST', `/${encodeURIComponent(id)}/cancel`)
+  } catch (e) {
+    // ignore
+  }
+  await deleteResponse(id)
+}
+
+/** Writes pending.json; on failure cancels + deletes the just-created OpenAI response and rethrows. */
+async function savePending(store, p, pending) {
+  try {
+    await store.upload(p.pending, JSON.stringify(pending), 'application/json')
+  } catch (e) {
+    await cancelAndDelete(pending.responseId)
+    throw e
+  }
+}
+
+function imageRequest(prompt, images, tool) {
+  return {
+    model: tryonModel(),
+    background: true,
+    store: true, // required to poll a background response after ~10 min; deleted after use
+    instructions: INSTRUCTIONS,
+    input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }, ...images] }],
+    tools: [tool],
+    tool_choice: { type: 'image_generation' },
+  }
+}
+
+/**
+ * POST body { itemIds, outfitName?, key, photo?: 1|2, colorHints?: { itemId: '#rrggbb' } } or { mode: 'test' }
+ * → { status: 'pending', key, responseId, stage }
+ */
 async function start(session, body) {
   requireOpenAIKey()
-  const { mode, ids, key, photo: slot } = validateStartBody(body)
+  const { mode, ids, key, photo: slot, colorHints } = validateStartBody(body)
   const uid = session.ownerId || session.user.id // shared wardrobe: owner's folder
   const store = storageClient(session)
   const p = paths(uid, key)
@@ -287,16 +469,18 @@ async function start(session, body) {
     }
   }
 
-  const tryonModel = (process.env.OPENAI_TRYON_MODEL || '').trim() || DEFAULT_TRYON_MODEL
-  const imageModel = (process.env.OPENAI_IMAGE_MODEL || '').trim() || DEFAULT_IMAGE_MODEL
-  const tool = { type: 'image_generation', model: imageModel, output_format: 'png' }
-  let content
+  const model = imageModel()
+  const tool = { type: 'image_generation', model, output_format: 'png' }
+  let prompt
+  let images = []
+  const record = { mode, photo: slot, stage: 'generating' }
 
   if (mode === 'test') {
     Object.assign(tool, { quality: 'low', size: '1024x1024', action: 'generate' })
-    content = [{ type: 'input_text', text: TEST_PROMPT }]
+    prompt = TEST_PROMPT
   } else {
-    const [photo, items] = await Promise.all([store.download(`${uid}/me/${PHOTO_FILES[slot]}`), loadItems(session, ids)])
+    const photoPath = `${uid}/me/${PHOTO_FILES[slot]}`
+    const [photo, items, bodyNote] = await Promise.all([store.download(photoPath), loadItems(session, ids), loadBodyNote(store, uid)])
     if (!photo) {
       throw new TryOnError(400, 'no_photo', slot === 2 ? 'Add your photo (Photo 2) in the Me tab first.' : 'Add your photo in the Me tab first.')
     }
@@ -307,55 +491,36 @@ async function start(session, body) {
     if (usable.length === 0) throw new TryOnError(400, 'no_items', "Couldn't load the photos of these items.")
 
     Object.assign(tool, {
-      quality: (process.env.OPENAI_IMAGE_QUALITY || '').trim() || DEFAULT_QUALITY,
+      quality: (process.env.OPENAI_IMAGE_QUALITY || '').trim() || defaultQuality(model),
       size: sizeFor(imageSize(photo)),
       action: 'edit',
     })
     // Older GPT Image models default to low input fidelity; gpt-image-2+ rejects the parameter.
-    if (/^gpt-image-1/.test(imageModel)) tool.input_fidelity = 'high'
-    content = [
-      { type: 'input_text', text: buildPrompt(usable) },
-      // detail 'high' (Responses input_image: low|high|auto|original; gpt-4.1 has no 'original').
+    if (/^gpt-image-1/.test(model)) tool.input_fidelity = 'high'
+    prompt = buildPrompt(usable, { bodyNote, colorHints })
+    images = [
       { type: 'input_image', image_url: dataUrl(photo), detail: 'high' }, // image 1 = the person (base to edit)
       ...bufs.filter(Boolean).map((b) => ({ type: 'input_image', image_url: dataUrl(b), detail: 'high' })),
     ]
+    Object.assign(record, {
+      prompt,
+      tool,
+      bodyNote,
+      photoPath,
+      garments: usable.map((it) => ({
+        path: it.image_path,
+        label: describe(it).slice(0, 200),
+        hex: colorHints[String(it.id).toLowerCase()] || null,
+      })),
+      retried: false,
+      issues: [],
+    })
   }
 
-  await store.remove([p.err])
-  const res = await openai('POST', '', {
-    model: tryonModel,
-    background: true,
-    store: true, // required to poll a background response after ~10 min; deleted on completion
-    instructions: INSTRUCTIONS,
-    input: [{ role: 'user', content }],
-    tools: [tool],
-    tool_choice: { type: 'image_generation' },
-  })
-  if (!res.ok) {
-    const mapped = mapOpenAIError(res.status, await readErr(res), `${tryonModel} / ${imageModel}`)
-    console.error(`[wardrobe] openai create response -> ${res.status} (${mapped.code})`)
-    await saveError(store, p, mapped.code, mapped.message)
-    throw new TryOnError(mapped.status, mapped.code, mapped.message)
-  }
-  const created = await res.json()
-  if (!created || !created.id) throw new TryOnError(502, 'empty', 'OpenAI did not accept the request. Please try again.')
-
-  try {
-    await store.upload(
-      p.pending,
-      JSON.stringify({ responseId: created.id, startedAt: new Date().toISOString(), mode, photo: slot }),
-      'application/json'
-    )
-  } catch (e) {
-    try {
-      await openai('POST', `/${encodeURIComponent(created.id)}/cancel`)
-    } catch (e2) {
-      // ignore
-    }
-    await deleteResponse(created.id)
-    throw e
-  }
-  return { status: 'pending', key, photo: slot, responseId: created.id }
+  await store.remove([p.err, p.candidate])
+  const responseId = await createResponse(imageRequest(prompt, images, tool), `${tryonModel()} / ${model}`, store, p)
+  await savePending(store, p, { responseId, startedAt: new Date().toISOString(), ...record })
+  return { status: 'pending', key, photo: slot, responseId, stage: 'generating' }
 }
 
 function failureMessage(resp) {
@@ -375,9 +540,8 @@ function failureMessage(resp) {
   return { code: code || 'failed', message: `Image generation failed${msg ? `: ${msg}` : '.'}` }
 }
 
-function extractImage(resp) {
-  const call = (resp.output || []).find((o) => o && o.type === 'image_generation_call' && typeof o.result === 'string' && o.result)
-  return call ? Buffer.from(call.result, 'base64') : null
+function imageCall(resp) {
+  return (resp.output || []).find((o) => o && o.type === 'image_generation_call' && typeof o.result === 'string' && o.result) || null
 }
 
 function outputText(resp) {
@@ -390,7 +554,145 @@ function outputText(resp) {
     .slice(0, 200)
 }
 
-/** POST body { key } → { status: 'pending' | 'done' | 'error' | 'none', error? } */
+function cleanIssues(list) {
+  return (Array.isArray(list) ? list : [])
+    .filter((x) => typeof x === 'string' && x.trim())
+    .map((x) => x.trim().slice(0, 240))
+    .slice(0, MAX_ISSUES)
+}
+
+async function readPending(store, p) {
+  try {
+    const buf = await store.download(p.pending)
+    return buf ? JSON.parse(buf.toString('utf8')) : null
+  } catch (e) {
+    return null
+  }
+}
+
+/** Saves the final PNG (+ meta), removes the working files. → { status: 'done', verified? } */
+async function finalize(ctx, image, meta) {
+  const { store, p } = ctx
+  await store.upload(p.png, image, 'image/png')
+  if (meta) {
+    try {
+      await store.upload(p.meta, JSON.stringify({ ...meta, at: new Date().toISOString() }), 'application/json')
+    } catch (e) {
+      // the look itself is saved; meta is informational
+    }
+  }
+  await store.remove(meta ? [p.pending, p.err, p.candidate] : [p.pending, p.err, p.candidate, p.meta])
+  return meta ? { status: 'done', verified: meta.verified } : { status: 'done' }
+}
+
+/** Accepts the stored candidate (first image) as the final look. */
+async function acceptCandidate(ctx, meta) {
+  const image = await ctx.store.download(ctx.p.candidate)
+  if (!image) {
+    const message = 'The generated look was lost. Please try again.'
+    await saveError(ctx.store, ctx.p, 'lost', message)
+    await ctx.store.remove([ctx.p.pending])
+    return { status: 'error', error: message }
+  }
+  return finalize(ctx, image, meta)
+}
+
+/** Signed URLs (1h, fetchable by OpenAI) for the owner photo, garment photos and optionally the candidate. */
+async function signInputs(ctx, withCandidate) {
+  const { pending, store, p } = ctx
+  const garments = Array.isArray(pending.garments) ? pending.garments : []
+  const list = [pending.photoPath, ...garments.map((g) => g.path), ...(withCandidate ? [p.candidate] : [])]
+  const urls = await store.signUrls(list, 3600)
+  if (!list.every((x) => typeof x === 'string' && urls[x])) throw new TryOnError(502, 'sign_failed', 'Could not prepare the photos.')
+  return { urls, garments }
+}
+
+async function startVerify(ctx) {
+  const { pending, p } = ctx
+  const { urls, garments } = await signInputs(ctx, true)
+  const img = (url) => ({ type: 'input_image', image_url: url, detail: 'high' })
+  const content = [
+    { type: 'input_text', text: verifyPrompt(pending) },
+    { type: 'input_text', text: 'ORIGINAL photo of the person:' },
+    img(urls[pending.photoPath]),
+    ...garments.flatMap((g, i) => [
+      { type: 'input_text', text: `Garment ${i + 1}: ${g.label}${g.hex ? ` · sampled colour ${g.hex}` : ''}` },
+      img(urls[g.path]),
+    ]),
+    { type: 'input_text', text: 'GENERATED try-on image to check:' },
+    img(urls[p.candidate]),
+  ]
+  const model = tryonModel()
+  const request = {
+    model,
+    background: true,
+    store: true,
+    instructions: VERIFY_INSTRUCTIONS,
+    input: [{ role: 'user', content }],
+    text: { format: { type: 'json_schema', name: 'tryon_review', schema: VERIFY_SCHEMA, strict: true } },
+  }
+  const reasoning = verifyReasoning(model)
+  if (reasoning) request.reasoning = reasoning
+  return createResponse(request, model)
+}
+
+async function startRegeneration(ctx, issues) {
+  const { pending } = ctx
+  const { urls, garments } = await signInputs(ctx, false)
+  const prompt = `${pending.prompt}\nCorrections from review of a previous attempt (fix ALL of these, keep every rule above): ${issues.join('; ')}`
+  const images = [pending.photoPath, ...garments.map((g) => g.path)].map((x) => ({ type: 'input_image', image_url: urls[x], detail: 'high' }))
+  return createResponse(imageRequest(prompt, images, pending.tool), `${tryonModel()} / ${(pending.tool && pending.tool.model) || imageModel()}`)
+}
+
+/** The generation (first or retry) finished with an image. */
+async function onImage(ctx, image) {
+  const { store, p, pending, responseId } = ctx
+  const stage = pending.stage || 'generating'
+  const canVerify = pending.mode !== 'test' && stage === 'generating' && verifyEnabled() && pending.prompt && pending.tool && pending.photoPath
+  if (!canVerify) {
+    const meta = stage === 'regenerating' ? { verified: 'retried', issues: cleanIssues(pending.issues) } : null
+    const out = await finalize(ctx, image, meta)
+    await deleteResponse(responseId)
+    return out
+  }
+  await store.upload(p.candidate, image, 'image/png')
+  let verifyId = null
+  try {
+    ;[verifyId] = await Promise.all([startVerify(ctx), deleteResponse(responseId)])
+  } catch (e) {
+    console.error(`[wardrobe] tryon verify start failed (${(e && e.code) || 'error'})`)
+    await deleteResponse(responseId)
+  }
+  if (!verifyId) return acceptCandidate(ctx, { verified: 'unverified', issues: [] })
+  await savePending(store, p, { ...pending, stage: 'verifying', responseId: verifyId })
+  return { status: 'pending', stage: 'verifying' }
+}
+
+/** The review finished: accept, or start the single retry with the reviewer's corrections. */
+async function onVerified(ctx, resp) {
+  const { store, p, pending, responseId } = ctx
+  await deleteResponse(responseId)
+  const parsed = resp.status === 'completed' ? parseJson(outputOf(resp).text) : null
+  if (!parsed || typeof parsed.pass !== 'boolean') {
+    console.error(`[wardrobe] tryon verify unreadable (${resp.status})`)
+    return acceptCandidate(ctx, { verified: 'unverified', issues: [] })
+  }
+  const issues = cleanIssues(parsed.issues)
+  if (parsed.pass) return acceptCandidate(ctx, { verified: 'pass', issues: [] })
+  if (pending.retried || !issues.length) return acceptCandidate(ctx, { verified: 'failed', issues })
+
+  let regenId = null
+  try {
+    regenId = await startRegeneration(ctx, issues)
+  } catch (e) {
+    console.error(`[wardrobe] tryon regenerate start failed (${(e && e.code) || 'error'})`)
+  }
+  if (!regenId) return acceptCandidate(ctx, { verified: 'failed', issues })
+  await savePending(store, p, { ...pending, stage: 'regenerating', responseId: regenId, retried: true, issues })
+  return { status: 'pending', stage: 'regenerating', issues }
+}
+
+/** POST body { key } → { status: 'pending' | 'done' | 'error' | 'none', stage?, issues?, verified?, error? } */
 async function status(session, body) {
   requireOpenAIKey()
   const key = typeof body.key === 'string' ? body.key.trim().toLowerCase() : ''
@@ -421,22 +723,22 @@ async function status(session, body) {
     return { status: 'none' }
   }
 
-  let pending = null
-  try {
-    const buf = await store.download(p.pending)
-    pending = buf ? JSON.parse(buf.toString('utf8')) : null
-  } catch (e) {
-    pending = null
-  }
+  const pending = await readPending(store, p)
   const responseId = pending && typeof pending.responseId === 'string' ? pending.responseId : ''
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(responseId)) {
     await store.remove([p.pending])
     return png ? { status: 'done' } : { status: 'none' }
   }
+  const stage = pending.stage || 'generating'
+  const pendingOut = () => ({ status: 'pending', stage, ...(stage === 'regenerating' ? { issues: cleanIssues(pending.issues) } : {}) })
 
   const res = await openai('GET', `/${encodeURIComponent(responseId)}`)
   if (res.status === 404) {
-    // Another poll already finished (and deleted) it, or it expired.
+    // Another poll already moved on (next stage / finished and deleted it), or it expired.
+    const latest = await readPending(store, p)
+    if (latest && latest.responseId && latest.responseId !== responseId) {
+      return { status: 'pending', stage: latest.stage || 'generating' }
+    }
     await store.remove([p.pending])
     const again = await store.list(p.dir, key)
     if (again.find((o) => o.name === `${key}.png`)) return { status: 'done' }
@@ -448,19 +750,23 @@ async function status(session, body) {
   if (!res.ok) {
     const mapped = mapOpenAIError(res.status, await readErr(res), 'responses')
     console.error(`[wardrobe] openai get response -> ${res.status} (${mapped.code})`)
-    if (res.status === 429 || res.status >= 500) return { status: 'pending' } // transient; keep polling
+    if (res.status === 429 || res.status >= 500) return pendingOut() // transient; keep polling
     throw new TryOnError(mapped.status, mapped.code, mapped.message)
   }
   const resp = await res.json()
 
-  if (resp.status === 'queued' || resp.status === 'in_progress') return { status: 'pending' }
+  if (resp.status === 'queued' || resp.status === 'in_progress') return pendingOut()
 
-  const image = resp.status === 'completed' ? extractImage(resp) : null
-  if (image) {
-    await store.upload(p.png, image, 'image/png')
-    await store.remove([p.pending, p.err])
-    await deleteResponse(responseId)
-    return { status: 'done' }
+  const ctx = { store, p, pending, responseId }
+  if (stage === 'verifying') return onVerified(ctx, resp)
+
+  const call = resp.status === 'completed' ? imageCall(resp) : null
+  if (call) {
+    if (typeof call.revised_prompt === 'string') {
+      // Length only (never content): a much shorter revised prompt means the mainline model rewrote ours.
+      console.log(`[wardrobe] tryon revised_prompt length ${call.revised_prompt.length} (sent ${(pending.prompt || '').length})`)
+    }
+    return onImage(ctx, Buffer.from(call.result, 'base64'))
   }
 
   let failure
@@ -473,9 +779,11 @@ async function status(session, body) {
     failure = failureMessage(resp)
   }
   console.error(`[wardrobe] tryon response ${resp.status} (${failure.code})`)
-  await saveError(store, p, failure.code, failure.message)
-  await store.remove([p.pending])
   await deleteResponse(responseId)
+  // The retry failed: keep the first (reviewed) image rather than nothing.
+  if (stage === 'regenerating') return acceptCandidate(ctx, { verified: 'failed', issues: cleanIssues(pending.issues) })
+  await saveError(store, p, failure.code, failure.message)
+  await store.remove([p.pending, p.candidate])
   return { status: 'error', error: failure.message }
 }
 
@@ -487,8 +795,11 @@ module.exports = {
   sizeFor,
   buildPrompt,
   mapOpenAIError,
-  DEFAULT_TRYON_MODEL,
+  parseColorHints,
+  tryonModel,
+  imageModel,
+  defaultQuality,
+  INSTRUCTIONS,
   DEFAULT_IMAGE_MODEL,
-  DEFAULT_QUALITY,
   PHOTO_FILES,
 }

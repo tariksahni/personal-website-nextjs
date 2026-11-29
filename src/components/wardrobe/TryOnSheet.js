@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { PHOTO_SLOTS, findLook, generateLook, getOwnerPhotos } from 'Lib/wardrobe/tryon'
+import { PHOTO_SLOTS, findLook, generateLook, getOwnerPhotos, stageText } from 'Lib/wardrobe/tryon'
 import { Overlay, LookImage, SaveShareButtons, DARK_BTN } from './LookViewer'
 import { Spinner } from './ui'
 
 const PRIMARY_LIGHT =
   'tw-inline-flex tw-w-full tw-items-center tw-justify-center tw-gap-2 tw-min-h-[44px] tw-m-0 tw-px-4 tw-rounded-xl tw-border-0 focus:tw-border-0 tw-bg-white active:tw-bg-stone-200 tw-text-[15px] tw-font-medium tw-text-stone-900 tw-cursor-pointer disabled:tw-opacity-50'
 
-const EMPTY = { phase: 'idle', look: null, error: null, startedAt: 0 } // phase: idle | generating | done | error
+const EMPTY = { phase: 'idle', look: null, error: null, startedAt: 0, stage: 'Generating…' } // phase: idle | generating | done | error
 
 /**
  * "Try it on" flow for one outfit. The owner can have two photos (Photo 1 / Photo 2): choose one
@@ -35,7 +35,7 @@ export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
   const generate = useCallback(
     async (slot, resumeOnly = false) => {
       setPhase('results')
-      patch(slot, { phase: 'generating', error: null, startedAt: Date.now() })
+      patch(slot, { phase: 'generating', error: null, startedAt: Date.now(), stage: 'Generating…' })
       try {
         const res = await generateLook({
           itemIds,
@@ -43,6 +43,9 @@ export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
           photo: slot,
           isCancelled: () => closed.current,
           resumeOnly,
+          onStage: (stage, issues) => {
+            if (!closed.current) patch(slot, { stage: stageText(stage, issues) })
+          },
         })
         if (closed.current || !res) return
         patch(slot, { phase: 'done', look: res })
@@ -195,9 +198,9 @@ export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
       body = (
         <div className="tw-text-center">
           <Spinner light className="tw-w-9 tw-h-9" />
-          <p className="tw-mt-4 tw-font-serif tw-text-xl">Generating your look…</p>
+          <p className="tw-mt-4 tw-font-serif tw-text-xl">{st.stage || 'Generating…'}</p>
           <p className="tw-mt-1 tw-text-sm tw-text-stone-400">
-            Photo {slot} · usually 1–2 min · {elapsed}s
+            Photo {slot} · usually 2–4 min (checked against your photo) · {elapsed}s
           </p>
           <p className="tw-mt-4 tw-max-w-xs tw-text-xs tw-leading-relaxed tw-text-stone-500">
             You can close this — the result will appear in My looks (Me tab) when it&apos;s ready.
