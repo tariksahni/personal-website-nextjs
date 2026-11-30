@@ -667,31 +667,50 @@ async function onImage(ctx, image) {
     await deleteResponse(responseId)
     return out
   }
+  // Netlify kills a call after 10s, so this poll only stores the image; the next poll starts the review.
+  // The generation response is kept until pending.json points at the review, so a killed call can't strand the look.
   await store.upload(p.candidate, image, 'image/png')
+  await store.upload(p.pending, JSON.stringify({ ...pending, candidateReady: true }), 'application/json')
+  return { status: 'pending', stage: 'verifying' }
+}
+
+/** Second half of onImage (no OpenAI GET): start the review, then drop the generation response. */
+async function startVerifyStep(ctx) {
+  const { store, p, pending, responseId } = ctx
   let verifyId = null
   try {
-    ;[verifyId] = await Promise.all([startVerify(ctx), deleteResponse(responseId)])
+    verifyId = await startVerify(ctx)
   } catch (e) {
     console.error(`[wardrobe] tryon verify start failed (${(e && e.code) || 'error'})`)
-    await deleteResponse(responseId)
   }
-  if (!verifyId) return acceptCandidate(ctx, { verified: 'unverified', issues: [] })
-  await savePending(store, p, { ...pending, stage: 'verifying', responseId: verifyId })
+  if (!verifyId) {
+    const out = await acceptCandidate(ctx, { verified: 'unverified', issues: [] })
+    await deleteResponse(responseId)
+    return out
+  }
+  const next = { ...pending, stage: 'verifying', responseId: verifyId }
+  delete next.candidateReady
+  await savePending(store, p, next)
+  await deleteResponse(responseId)
   return { status: 'pending', stage: 'verifying' }
 }
 
 /** The review finished: accept, or start the single retry with the reviewer's corrections. */
 async function onVerified(ctx, resp) {
   const { store, p, pending, responseId } = ctx
-  await deleteResponse(responseId)
+  const acceptThenDelete = async (meta) => {
+    const out = await acceptCandidate(ctx, meta)
+    await deleteResponse(responseId)
+    return out
+  }
   const parsed = resp.status === 'completed' ? parseJson(outputOf(resp).text) : null
   if (!parsed || typeof parsed.pass !== 'boolean') {
     console.error(`[wardrobe] tryon verify unreadable (${resp.status})`)
-    return acceptCandidate(ctx, { verified: 'unverified', issues: [] })
+    return acceptThenDelete({ verified: 'unverified', issues: [] })
   }
   const issues = cleanIssues(parsed.issues)
-  if (parsed.pass) return acceptCandidate(ctx, { verified: 'pass', issues: [] })
-  if (pending.retried || !issues.length) return acceptCandidate(ctx, { verified: 'failed', issues })
+  if (parsed.pass) return acceptThenDelete({ verified: 'pass', issues: [] })
+  if (pending.retried || !issues.length) return acceptThenDelete({ verified: 'failed', issues })
 
   let regenId = null
   try {
@@ -699,8 +718,9 @@ async function onVerified(ctx, resp) {
   } catch (e) {
     console.error(`[wardrobe] tryon regenerate start failed (${(e && e.code) || 'error'})`)
   }
-  if (!regenId) return acceptCandidate(ctx, { verified: 'failed', issues })
+  if (!regenId) return acceptThenDelete({ verified: 'failed', issues })
   await savePending(store, p, { ...pending, stage: 'regenerating', responseId: regenId, retried: true, issues })
+  await deleteResponse(responseId)
   return { status: 'pending', stage: 'regenerating', issues }
 }
 
@@ -744,6 +764,9 @@ async function status(session, body) {
   const stage = pending.stage || 'generating'
   const pendingOut = () => ({ status: 'pending', stage, ...(stage === 'regenerating' ? { issues: cleanIssues(pending.issues) } : {}) })
 
+  const ctx = { store, p, pending, responseId }
+  if (stage === 'generating' && pending.candidateReady) return startVerifyStep(ctx)
+
   const res = await openai('GET', `/${encodeURIComponent(responseId)}`)
   if (res.status === 404) {
     // Another poll already moved on (next stage / finished and deleted it), or it expired.
@@ -751,9 +774,17 @@ async function status(session, body) {
     if (latest && latest.responseId && latest.responseId !== responseId) {
       return { status: 'pending', stage: latest.stage || 'generating' }
     }
-    await store.remove([p.pending])
     const again = await store.list(p.dir, key)
-    if (again.find((o) => o.name === `${key}.png`)) return { status: 'done' }
+    if (again.find((o) => o.name === `${key}.png`)) {
+      await store.remove([p.pending])
+      return { status: 'done' }
+    }
+    // An image was already made (an earlier call was cut off mid-step): keep it rather than fail.
+    if (again.find((o) => o.name === `${key}.candidate.png`)) {
+      console.error(`[wardrobe] tryon response missing at stage ${stage}; using the stored image`)
+      return acceptCandidate(ctx, { verified: 'unverified', issues: cleanIssues(pending.issues) })
+    }
+    await store.remove([p.pending])
     if (again.find((o) => o.name === `${key}.error.json`)) return errorResult()
     const message = 'This generation expired. Please try again.'
     await saveError(store, p, 'expired', message)
@@ -769,7 +800,6 @@ async function status(session, body) {
 
   if (resp.status === 'queued' || resp.status === 'in_progress') return pendingOut()
 
-  const ctx = { store, p, pending, responseId }
   if (stage === 'verifying') return onVerified(ctx, resp)
 
   const call = resp.status === 'completed' ? imageCall(resp) : null
@@ -791,9 +821,13 @@ async function status(session, body) {
     failure = failureMessage(resp)
   }
   console.error(`[wardrobe] tryon response ${resp.status} (${failure.code})`)
-  await deleteResponse(responseId)
   // The retry failed: keep the first (reviewed) image rather than nothing.
-  if (stage === 'regenerating') return acceptCandidate(ctx, { verified: 'failed', issues: cleanIssues(pending.issues) })
+  if (stage === 'regenerating') {
+    const out = await acceptCandidate(ctx, { verified: 'failed', issues: cleanIssues(pending.issues) })
+    await deleteResponse(responseId)
+    return out
+  }
+  await deleteResponse(responseId)
   await saveError(store, p, failure.code, failure.message)
   await store.remove([p.pending, p.candidate])
   return { status: 'error', error: failure.message }
