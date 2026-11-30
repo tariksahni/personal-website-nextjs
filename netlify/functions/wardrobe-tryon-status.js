@@ -10,7 +10,7 @@
  * The OpenAI response id is read from {uid}/tryons/{key}.pending.json in the user's storage,
  * never from the client. After the image, a background review (vision model, JSON {pass, issues}) compares it with
  * the owner photo and garment photos; on fail ONE corrected regeneration runs and its result is accepted.
- * Every stored OpenAI response is deleted after use. TRYON_VERIFY=off skips the review.
+ * Every stored OpenAI response is deleted after use. TRYON_VERIFY=off skips the review (previews, "-pv" keys, never get one).
  */
 const { withHandler, parseBody } = require('./_lib/http')
 const { requireOwner } = require('./_lib/auth')

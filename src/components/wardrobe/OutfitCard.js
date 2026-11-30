@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CATEGORY_LABEL, FORMALITY_LABEL, BTN_PRIMARY, BTN_SECONDARY, Spinner } from './ui'
 import { Overlay } from './LookViewer'
+import OutfitPreview from './OutfitPreview'
 
 const ORDER = ['outerwear', 'top', 'bottom', 'shoes', 'accessory']
 // Static class names so Tailwind keeps them.
@@ -57,16 +58,21 @@ function PieceViewer({ pieces, index, urls, onIndex, onClose }) {
 }
 
 /**
- * One suggested outfit: thumbnails, name, reason, "Wearing this".
+ * One suggested outfit: thumbnails, a small picture of the owner wearing it, name, reason, "Wearing this".
  * `itemsById` resolves outfit.item_ids against the loaded closet; ids of deleted items are skipped.
+ * previewPhoto: 1 | 2 = owner photo for the auto preview, null = no owner photo (hint), undefined = no picture.
+ * previewRefresh: bump to re-check the picture (e.g. after the try-on sheet closes).
+ * onTryOn(itemIds, photo?) opens the full try-on (photo given when opened from the picture).
  */
-export default function OutfitCard({ outfit, itemsById, urls, worn, wornOther, busy, disabled, onWear, onTryOn }) {
+export default function OutfitCard({ outfit, itemsById, urls, worn, wornOther, busy, disabled, onWear, onTryOn, previewPhoto, previewRefresh }) {
   const pieces = (outfit.item_ids || [])
     .map((id) => itemsById[id])
     .filter(Boolean)
     .sort((a, b) => ORDER.indexOf(a.category) - ORDER.indexOf(b.category))
   const missing = (outfit.item_ids || []).length - pieces.length
   const [openIndex, setOpenIndex] = useState(null)
+  const pieceIds = pieces.map((it) => it.id)
+  const showPreview = !!onTryOn && previewPhoto !== undefined && pieces.length > 0
 
   return (
     <article
@@ -110,17 +116,29 @@ export default function OutfitCard({ outfit, itemsById, urls, worn, wornOther, b
         )}
       </div>
 
-      <h3 className="tw-m-0 tw-mt-2 tw-font-serif tw-text-lg tw-font-normal tw-leading-snug tw-text-stone-900">{outfit.name}</h3>
-      {outfit.reason && <p className="tw-mt-1 tw-text-sm tw-leading-relaxed tw-text-stone-600">{outfit.reason}</p>}
-      {missing > 0 && pieces.length > 0 && (
-        <p className="tw-mt-1 tw-text-xs tw-text-amber-700">
-          {missing === 1 ? '1 item was' : `${missing} items were`} removed from your closet.
-        </p>
-      )}
+      <div className="tw-mt-2 tw-flex tw-gap-3">
+        {showPreview && (
+          <OutfitPreview
+            itemIds={pieceIds}
+            photo={previewPhoto}
+            refreshKey={previewRefresh}
+            onOpen={(photo) => onTryOn(pieceIds, photo)}
+          />
+        )}
+        <div className="tw-min-w-0 tw-flex-1">
+          <h3 className="tw-m-0 tw-font-serif tw-text-lg tw-font-normal tw-leading-snug tw-text-stone-900">{outfit.name}</h3>
+          {outfit.reason && <p className="tw-mt-1 tw-text-sm tw-leading-relaxed tw-text-stone-600">{outfit.reason}</p>}
+          {missing > 0 && pieces.length > 0 && (
+            <p className="tw-mt-1 tw-text-xs tw-text-amber-700">
+              {missing === 1 ? '1 item was' : `${missing} items were`} removed from your closet.
+            </p>
+          )}
+        </div>
+      </div>
 
       <div className="tw-mt-3 tw-space-y-2">
         {onTryOn && pieces.length > 0 && (
-          <button type="button" onClick={() => onTryOn(pieces.map((it) => it.id))} className={`${BTN_SECONDARY} tw-w-full`}>
+          <button type="button" onClick={() => onTryOn(pieceIds)} className={`${BTN_SECONDARY} tw-w-full`}>
             <span aria-hidden>✧</span> Try it on
           </button>
         )}

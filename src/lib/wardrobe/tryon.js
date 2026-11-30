@@ -9,6 +9,7 @@
 //   {uid}/me/body.json                { text, updatedAt } "how my body should look in try-ons" (top-priority rule)
 // key must match netlify/functions/_lib/tryon.js → tryOnKey(). Photo 2 keys end in "-p2".
 // (Photo 1 keys are the plain hash, so looks created before Photo 2 existed still resolve.)
+// Outfit-card previews use the full key + "-pv" ({key}-pv.png): medium quality, never reviewed, not in My looks.
 import { supabase } from 'Lib/supabase'
 import { callFn, ApiError } from './api'
 import { BUCKET, getOwnerId, getSignedUrls } from './data'
@@ -21,7 +22,8 @@ const POLL_MAX_MS = 6 * 60 * 1000 // generate + review + one corrected retry can
 const PENDING_STALE_MS = 15 * 60 * 1000
 const BODY_FILE = 'body.json'
 export const MAX_BODY_NOTE = 1000
-const LOOK_PNG_RE = /^(?:[0-9a-f]{32}(?:-p2)?)\.png$/ // final looks only (not *.candidate.png / test-*)
+const LOOK_PNG_RE = /^(?:[0-9a-f]{32}(?:-p2)?)\.png$/ // full looks only (not *-pv previews / *.candidate.png / test-*)
+const PREVIEW_SUFFIX = '-pv'
 
 function bucket() {
   return supabase.storage.from(BUCKET)
@@ -44,19 +46,19 @@ function slotOf(photo) {
 
 /**
  * Stable key for a set of item ids + owner photo: first 32 hex chars of
- * sha256(sorted unique ids joined by ","), plus "-p2" for Photo 2.
+ * sha256(sorted unique ids joined by ","), plus "-p2" for Photo 2, plus "-pv" for a preview.
  */
-export async function tryOnKey(itemIds, photo = 1) {
+export async function tryOnKey(itemIds, photo = 1, preview = false) {
   const ids = Array.from(new Set((itemIds || []).map((x) => String(x).trim().toLowerCase()))).sort()
   const bytes = new TextEncoder().encode(ids.join(','))
   const hash = await crypto.subtle.digest('SHA-256', bytes)
   const hex = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 32)
-  return slotOf(photo) === 2 ? `${hex}-p2` : hex
+  return `${slotOf(photo) === 2 ? `${hex}-p2` : hex}${preview ? PREVIEW_SUFFIX : ''}`
 }
 
 /** Which owner photo a look key was made from (1 | 2). */
 export function photoOfKey(key) {
-  return /-p2$/.test(key || '') ? 2 : 1
+  return /-p2(?:-pv)?$/.test(key || '') ? 2 : 1
 }
 
 // ---------------------------------------------------------------- owner photo
@@ -237,15 +239,42 @@ export async function sampleColorHints(itemIds) {
 
 // ---------------------------------------------------------------- looks
 
-/** Status of one look: { png, error, pending } (storage objects or null). */
-async function lookStatus(uid, key) {
-  const { data, error } = await bucket().list(`${uid}/tryons`, { search: key, limit: 10 })
+// The search is a name prefix, so a Photo 1 key also lists its -p2 / -pv siblings (up to ~16 files).
+async function listKeyFiles(uid, key) {
+  const { data, error } = await bucket().list(`${uid}/tryons`, { search: key, limit: 50 })
   if (error) throw fail(error, 'Could not check the look.')
-  const find = (suffix) => (data || []).find((o) => o.name === `${key}${suffix}`) || null
+  return data || []
+}
+
+function statusIn(list, key) {
+  const find = (suffix) => list.find((o) => o.name === `${key}${suffix}`) || null
   return { png: find('.png'), error: find('.error.json'), pending: find('.pending.json') }
 }
 
+/** Status of one look: { png, error, pending } (storage objects or null). */
+async function lookStatus(uid, key) {
+  return statusIn(await listKeyFiles(uid, key), key)
+}
+
 const stamp = (o) => (o ? o.updated_at || o.created_at || '' : '')
+const isFresh = (o) => !!o && Date.now() - Date.parse(stamp(o)) < PENDING_STALE_MS
+
+// Signed URLs of finished looks / previews seen in this page session (key -> { url, at }), so cards that
+// remount (tab switch, new suggestions with the same outfit) show their picture instantly.
+const URL_CACHE_MS = 50 * 60 * 1000
+const urlCache = new Map()
+
+function remember(look) {
+  if (look && look.key && look.url) urlCache.set(look.key, { look, at: Date.now() })
+  return look
+}
+
+/** A recently signed look for this key, or null. */
+export function cachedLook(key) {
+  const hit = urlCache.get(key)
+  if (!hit || Date.now() - hit.at > URL_CACHE_MS) return null
+  return hit.look
+}
 
 /** Cached look for these items + photo slot. Also reports an in-flight generation (pending). */
 export async function findLook(itemIds, photo = 1) {
@@ -253,12 +282,48 @@ export async function findLook(itemIds, photo = 1) {
   const slot = slotOf(photo)
   const key = await tryOnKey(itemIds, slot)
   const s = await lookStatus(uid, key)
-  const pendingFresh = !!s.pending && Date.now() - Date.parse(stamp(s.pending)) < PENDING_STALE_MS
+  const pendingFresh = isFresh(s.pending)
   if (s.png) {
     const path = `${uid}/tryons/${key}.png`
-    return { key, photo: slot, path, url: await signedUrl(path), updatedAt: stamp(s.png), pending: pendingFresh }
+    remember({ key, photo: slot, path, url: await signedUrl(path), updatedAt: stamp(s.png) })
+    return { ...cachedLook(key), pending: pendingFresh }
   }
   return { key, photo: slot, path: null, url: null, pending: pendingFresh }
+}
+
+/**
+ * Everything an outfit card needs for one photo, from ONE storage listing:
+ * { fullKey, previewKey, full, fullPending, preview, previewPending, previewError }
+ * full / preview = { key, photo, path, url, updatedAt } or null; *Pending = started-at ms of a fresh
+ * generation (0 when none); previewError = last preview failure message or null.
+ */
+export async function getCardLook(itemIds, photo = 1) {
+  const uid = await getOwnerId()
+  const slot = slotOf(photo)
+  const fullKey = await tryOnKey(itemIds, slot)
+  const previewKey = `${fullKey}${PREVIEW_SUFFIX}`
+  const list = await listKeyFiles(uid, fullKey)
+  const f = statusIn(list, fullKey)
+  const pv = statusIn(list, previewKey)
+  const since = (o) => (isFresh(o) ? Date.parse(o.created_at || stamp(o)) || Date.now() : 0)
+  const look = async (key, obj) => {
+    if (!obj) return null
+    const path = `${uid}/tryons/${key}.png`
+    return remember({ key, photo: slot, path, url: await signedUrl(path), updatedAt: stamp(obj) })
+  }
+  const full = await look(fullKey, f.png)
+  const preview = full ? null : await look(previewKey, pv.png)
+  let previewError = null
+  if (!full && !preview && !pv.pending && pv.error) {
+    try {
+      const { data } = await bucket().download(`${uid}/tryons/${previewKey}.error.json`)
+      previewError = (data && JSON.parse(await data.text()).error) || null
+    } catch (e) {
+      // unreadable: fall back to the generic text
+    }
+    previewError = previewError || 'The preview failed.'
+  }
+  return { fullKey, previewKey, full, fullPending: since(f.pending), preview, previewPending: since(pv.pending), previewError }
 }
 
 function sleep(ms) {
@@ -300,7 +365,7 @@ async function pollStatus(key, isCancelled, onStage) {
     }
     if (res.status === 'done') {
       const path = `${uid}/tryons/${key}.png`
-      return { key, photo: photoOfKey(key), path, url: await signedUrl(path), updatedAt: new Date().toISOString() }
+      return remember({ key, photo: photoOfKey(key), path, url: await signedUrl(path), updatedAt: new Date().toISOString() })
     }
     if (res.status === 'error') throw new Error(res.error || 'Generating the look failed.')
     if (res.status === 'none') throw new Error('The generation was lost. Please try again.')
@@ -309,20 +374,59 @@ async function pollStatus(key, isCancelled, onStage) {
   throw new Error('Still not ready after 6 minutes. Reopen this outfit\'s try-on later to pick it up, or try again.')
 }
 
+// In-flight generations by key: { promise, subs }. Callers for the same key (several cards showing the same
+// outfit, a card and the full try-on sheet, a remounted card) share ONE start request and ONE status poll.
+// The poll stops (resolves null) once every subscriber is cancelled; the entry is dropped when it settles.
+const runs = new Map()
+
+function joinRun(key, sub, work) {
+  let run = runs.get(key)
+  if (!run) {
+    const subs = new Set([sub])
+    const alive = (s) => !(s.isCancelled && s.isCancelled())
+    const allCancelled = () => ![...subs].some(alive)
+    const onStage = (stage, issues) =>
+      subs.forEach((s) => {
+        if (s.onStage && alive(s)) s.onStage(stage, issues)
+      })
+    run = { subs }
+    run.promise = Promise.resolve()
+      .then(() => work(allCancelled, onStage))
+      .finally(() => {
+        if (runs.get(key) === run) runs.delete(key)
+      })
+    runs.set(key, run)
+  } else {
+    run.subs.add(sub)
+  }
+  return run.promise
+}
+
+/** True while this page is starting / polling a generation for this key. */
+export function isRunning(key) {
+  return runs.has(key)
+}
+
 /**
  * Starts a try-on via wardrobe-tryon-start (OpenAI background response), then polls
  * wardrobe-tryon-status. With resumeOnly it just resumes polling an in-flight generation.
+ * preview: the quick outfit-card picture (key + "-pv", medium quality, no review).
+ * Joins an in-flight run for the same key instead of starting / polling twice.
  */
-export async function generateLook({ itemIds, outfitName, photo = 1, isCancelled, resumeOnly = false, onStage }) {
+export async function generateLook({ itemIds, outfitName, photo = 1, isCancelled, resumeOnly = false, onStage, preview = false }) {
   const slot = slotOf(photo)
-  const key = await tryOnKey(itemIds, slot)
-  if (!resumeOnly) {
-    // Re-sampled on every start (incl. Regenerate); not part of the cache key.
-    const colorHints = await sampleColorHints(itemIds)
-    await callFn('wardrobe-tryon-start', { itemIds, outfitName, key, photo: slot, colorHints }, { timeoutMs: 30000 })
-    if (onStage) onStage('generating', [])
-  }
-  return pollStatus(key, isCancelled, onStage)
+  const key = await tryOnKey(itemIds, slot, preview)
+  return joinRun(key, { isCancelled, onStage }, async (allCancelled, stage) => {
+    if (!resumeOnly) {
+      // Re-sampled on every start (incl. Regenerate); not part of the cache key.
+      const colorHints = await sampleColorHints(itemIds)
+      const body = { itemIds, outfitName, key, photo: slot, colorHints }
+      if (preview) body.preview = true
+      await callFn('wardrobe-tryon-start', body, { timeoutMs: 30000 })
+      stage('generating', [])
+    }
+    return pollStatus(key, allCancelled, stage)
+  })
 }
 
 // TEMP: test image button — remove after dashboard check

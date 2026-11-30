@@ -19,9 +19,11 @@
 // Stages (pending.stage): generating → verifying → done (pass)
 //                                     → regenerating (ONE retry with the reviewer's corrections) → done
 // Every step is one short OpenAI call (create / GET / DELETE) so each status call stays well under 10s.
-// TRYON_VERIFY=off disables verification. Test mode never verifies.
+// TRYON_VERIFY=off disables verification. Test mode and previews never verify.
 // key = first 32 hex chars of sha256(sorted unique lower-case item ids joined by ","), or "test-<ms>".
 // Photo 2 looks use the same hash + "-p2" (Photo 1 keys are unchanged, so existing looks still resolve).
+// Previews (start { preview: true }): the full key + "-pv" (e.g. "<hash>-pv", "<hash>-p2-pv"): same prompt and
+// image model, quality OPENAI_PREVIEW_QUALITY (default medium), no review and no retry. Shown on outfit cards only.
 const crypto = require('crypto')
 const { HttpError } = require('./http')
 const { storageClient } = require('./storage')
@@ -43,7 +45,7 @@ const MAX_BODY_NOTE = 1000
 const MAX_ISSUES = 6
 const OPENAI_TIMEOUT_MS = 6000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-const KEY_RE = /^(?:[0-9a-f]{32}(?:-p2)?|test-\d{10,16})$/
+const KEY_RE = /^(?:[0-9a-f]{32}(?:-p2)?(?:-pv)?|test-\d{10,16})$/
 const PHOTO_FILES = { 1: 'photo.jpg', 2: 'photo2.jpg' }
 const CATEGORY_ORDER = ['top', 'outerwear', 'bottom', 'shoes', 'accessory']
 const TEST_PROMPT =
@@ -61,6 +63,11 @@ function imageModel() {
 // OPENAI_IMAGE_QUALITY=xhigh|max brings it back on Sunburst/Flare (2.5+).
 function defaultQuality() {
   return 'high'
+}
+
+// Auto previews on outfit cards: cheaper and faster than a full look (which also gets reviewed).
+function previewQuality() {
+  return (process.env.OPENAI_PREVIEW_QUALITY || '').trim() || 'medium'
 }
 
 function verifyEnabled() {
@@ -83,10 +90,10 @@ function normaliseIds(ids) {
   return Array.from(new Set((ids || []).map((x) => String(x).trim().toLowerCase()))).sort()
 }
 
-/** Must match src/lib/wardrobe/tryon.js → tryOnKey(). Photo 1 keeps the original formula. */
-function tryOnKey(itemIds, photo = 1) {
+/** Must match src/lib/wardrobe/tryon.js → tryOnKey(). Photo 1 keeps the original formula; previews add "-pv". */
+function tryOnKey(itemIds, photo = 1, preview = false) {
   const hash = crypto.createHash('sha256').update(normaliseIds(itemIds).join(',')).digest('hex').slice(0, 32)
-  return photo === 2 ? `${hash}-p2` : hash
+  return `${photo === 2 ? `${hash}-p2` : hash}${preview ? '-pv' : ''}`
 }
 
 function parsePhoto(v) {
@@ -347,16 +354,17 @@ function parseColorHints(raw, ids) {
 }
 
 function validateStartBody(body) {
-  if (body.mode === 'test') return { mode: 'test', ids: [], key: `test-${Date.now()}`, photo: 1, colorHints: {} }
+  if (body.mode === 'test') return { mode: 'test', ids: [], key: `test-${Date.now()}`, photo: 1, colorHints: {}, preview: false }
+  const preview = body.preview === true
   const photo = parsePhoto(body.photo)
   const raw = Array.isArray(body.itemIds) ? body.itemIds : null
   if (!raw || raw.length === 0) throw new HttpError(400, 'Pick at least one item to try on.')
   const ids = normaliseIds(raw)
   if (ids.length > MAX_ITEMS) throw new HttpError(400, `Too many items (max ${MAX_ITEMS}).`)
   if (!ids.every((id) => UUID_RE.test(id))) throw new HttpError(400, 'itemIds must be item UUIDs.')
-  const key = tryOnKey(ids, photo)
+  const key = tryOnKey(ids, photo, preview) // a "-pv" key is only valid with preview: true (and vice versa)
   if (typeof body.key !== 'string' || body.key.toLowerCase() !== key) throw new HttpError(400, 'Invalid try-on key.')
-  return { mode: 'tryon', ids, key, photo, colorHints: parseColorHints(body.colorHints, ids) }
+  return { mode: 'tryon', ids, key, photo, colorHints: parseColorHints(body.colorHints, ids), preview }
 }
 
 async function loadItems({ supabaseUrl, anonKey, token }, ids) {
@@ -463,12 +471,12 @@ function imageRequest(prompt, images, tool) {
 }
 
 /**
- * POST body { itemIds, outfitName?, key, photo?: 1|2, colorHints?: { itemId: '#rrggbb' } } or { mode: 'test' }
+ * POST body { itemIds, outfitName?, key, photo?: 1|2, preview?: true, colorHints?: { itemId: '#rrggbb' } } or { mode: 'test' }
  * → { status: 'pending', key, responseId, stage }
  */
 async function start(session, body) {
   requireOpenAIKey()
-  const { mode, ids, key, photo: slot, colorHints } = validateStartBody(body)
+  const { mode, ids, key, photo: slot, colorHints, preview } = validateStartBody(body)
   const uid = session.ownerId || session.user.id // shared wardrobe: owner's folder
   const store = storageClient(session)
   const p = paths(uid, key)
@@ -485,7 +493,7 @@ async function start(session, body) {
   const tool = { type: 'image_generation', model, output_format: 'png' }
   let prompt
   let images = []
-  const record = { mode, photo: slot, stage: 'generating' }
+  const record = { mode, photo: slot, stage: 'generating', ...(preview ? { preview: true } : {}) }
 
   if (mode === 'test') {
     Object.assign(tool, { quality: 'low', size: '1024x1024', action: 'generate' })
@@ -503,7 +511,7 @@ async function start(session, body) {
     if (usable.length === 0) throw new TryOnError(400, 'no_items', "Couldn't load the photos of these items.")
 
     Object.assign(tool, {
-      quality: (process.env.OPENAI_IMAGE_QUALITY || '').trim() || defaultQuality(),
+      quality: preview ? previewQuality() : (process.env.OPENAI_IMAGE_QUALITY || '').trim() || defaultQuality(),
       size: sizeFor(imageSize(photo)),
       action: 'edit',
     })
@@ -532,7 +540,7 @@ async function start(session, body) {
   await store.remove([p.err, p.candidate])
   const responseId = await createResponse(imageRequest(prompt, images, tool), `${tryonModel()} / ${model}`, store, p)
   await savePending(store, p, { responseId, startedAt: new Date().toISOString(), ...record })
-  return { status: 'pending', key, photo: slot, responseId, stage: 'generating' }
+  return { status: 'pending', key, photo: slot, responseId, stage: 'generating', ...(preview ? { preview: true } : {}) }
 }
 
 function failureMessage(resp) {
@@ -660,7 +668,7 @@ async function startRegeneration(ctx, issues) {
 async function onImage(ctx, image) {
   const { store, p, pending, responseId } = ctx
   const stage = pending.stage || 'generating'
-  const canVerify = pending.mode !== 'test' && stage === 'generating' && verifyEnabled() && pending.prompt && pending.tool && pending.photoPath
+  const canVerify = pending.mode !== 'test' && !pending.preview && stage === 'generating' && verifyEnabled() && pending.prompt && pending.tool && pending.photoPath
   if (!canVerify) {
     const meta = stage === 'regenerating' ? { verified: 'retried', issues: cleanIssues(pending.issues) } : null
     const out = await finalize(ctx, image, meta)
@@ -845,6 +853,7 @@ module.exports = {
   tryonModel,
   imageModel,
   defaultQuality,
+  previewQuality,
   INSTRUCTIONS,
   DEFAULT_IMAGE_MODEL,
   PHOTO_FILES,

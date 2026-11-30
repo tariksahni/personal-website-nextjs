@@ -12,8 +12,10 @@ const EMPTY = { phase: 'idle', look: null, error: null, startedAt: 0, stage: 'Ge
  * "Try it on" flow for one outfit. The owner can have two photos (Photo 1 / Photo 2): choose one
  * or both before generating. Cached looks per photo show immediately; "Both" runs two jobs in
  * parallel and the results are shown with a Photo 1 / Photo 2 toggle (tap or swipe).
+ * `photo` (1 | 2, optional; from an outfit card's preview picture) opens on that photo and, when it has no
+ * full look yet, starts the full-quality (reviewed) look for it straight away.
  */
-export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
+export default function TryOnSheet({ outfit, itemIds, photo, onClose, onGoToMe }) {
   const [phase, setPhase] = useState('checking') // checking | needPhoto | choose | results | error
   const [photos, setPhotos] = useState({ 1: null, 2: null })
   const [slots, setSlots] = useState({ 1: EMPTY, 2: EMPTY })
@@ -70,7 +72,8 @@ export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
         setPhotos(ph)
         const cached = { 1: c1, 2: c2 }
         const shown = PHOTO_SLOTS.filter((s) => cached[s].url || cached[s].pending)
-        if (shown.length) {
+        const want = PHOTO_SLOTS.includes(photo) && ph[photo] ? photo : null
+        if (shown.length || want) {
           setSlots((prev) => {
             const next = { ...prev }
             shown.forEach((s) => {
@@ -78,9 +81,10 @@ export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
             })
             return next
           })
-          setActive(shown[0])
+          setActive(want || shown[0])
           setPhase('results')
           shown.filter((s) => !cached[s].url).forEach((s) => generate(s, true))
+          if (want && !shown.includes(want)) generate(want, false)
           return
         }
         const available = PHOTO_SLOTS.filter((s) => ph[s])

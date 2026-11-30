@@ -105,7 +105,21 @@ function PiecePicker({ items, urls, initialCategory, onPick, onClose }) {
  * State lives in the page (`anchor` / `setAnchor`) so it survives tab switches and "Style this piece" from the Closet:
  *   anchor = { id, payload, pending, error, start }   // start: set by the Closet to auto-generate once
  */
-export default function BuildAround({ items, urls, itemsById, anchor, setAnchor, date, includeJacket, wearLog, wearing, onWear, onTryOn }) {
+export default function BuildAround({
+  items,
+  urls,
+  itemsById,
+  anchor,
+  setAnchor,
+  date,
+  includeJacket,
+  wearLog,
+  wearing,
+  onWear,
+  onTryOn,
+  previewPhoto,
+  previewRefresh,
+}) {
   const [picking, setPicking] = useState(false)
   const item = anchor && anchor.id ? itemsById[anchor.id] : null
   const payload = anchor && anchor.payload && anchor.payload.anchorId === anchor.id ? anchor.payload : null
@@ -215,7 +229,9 @@ export default function BuildAround({ items, urls, itemsById, anchor, setAnchor,
                 busy={wearing === `anchor:${i}`}
                 disabled={!!wearing}
                 onWear={() => onWear(outfit, i)}
-                onTryOn={(itemIds) => onTryOn({ outfit, itemIds })}
+                onTryOn={(itemIds, photo) => onTryOn({ outfit, itemIds, photo })}
+                previewPhoto={previewPhoto}
+                previewRefresh={previewRefresh}
               />
             ))}
           </div>
