@@ -57,18 +57,26 @@ function imageModel() {
   return (process.env.OPENAI_IMAGE_MODEL || '').trim() || DEFAULT_IMAGE_MODEL
 }
 
-// Quality first: Sunburst/Flare (2.5+) accept xhigh|max; earlier GPT Image models top out at high.
-function defaultQuality(model) {
-  return /^gpt-image-(2\.[5-9]|[3-9])/.test(model) ? 'xhigh' : 'high'
+// 'high' by default: xhigh roughly doubles render time (twice per look when the review asks for a retry).
+// OPENAI_IMAGE_QUALITY=xhigh|max brings it back on Sunburst/Flare (2.5+).
+function defaultQuality() {
+  return 'high'
 }
 
 function verifyEnabled() {
   return !/^(off|false|0|no)$/i.test((process.env.TRYON_VERIFY || '').trim())
 }
 
-// Reasoning effort for the reviewer (reasoning models only).
-function verifyReasoning(model) {
-  return /^(gpt-5|gpt-6|gpt-7|o\d)/i.test(model) ? { effort: 'high' } : null
+const REASONING_MODEL_RE = /^(gpt-5|gpt-6|gpt-7|o\d)/i
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+// Low reasoning keeps each step fast: the mainline model only forwards our prompt to the image tool,
+// and the reviewer compares images (vision), which gains little from long reasoning.
+// OPENAI_TRYON_EFFORT overrides both (low|medium|high|xhigh|max).
+function tryonReasoning(model) {
+  if (!REASONING_MODEL_RE.test(model)) return null
+  const env = (process.env.OPENAI_TRYON_EFFORT || '').trim().toLowerCase()
+  return { effort: EFFORTS.includes(env) ? env : 'low' }
 }
 
 function normaliseIds(ids) {
@@ -439,8 +447,9 @@ async function savePending(store, p, pending) {
 }
 
 function imageRequest(prompt, images, tool) {
-  return {
-    model: tryonModel(),
+  const model = tryonModel()
+  const request = {
+    model,
     background: true,
     store: true, // required to poll a background response after ~10 min; deleted after use
     instructions: INSTRUCTIONS,
@@ -448,6 +457,9 @@ function imageRequest(prompt, images, tool) {
     tools: [tool],
     tool_choice: { type: 'image_generation' },
   }
+  const reasoning = tryonReasoning(model)
+  if (reasoning) request.reasoning = reasoning
+  return request
 }
 
 /**
@@ -491,7 +503,7 @@ async function start(session, body) {
     if (usable.length === 0) throw new TryOnError(400, 'no_items', "Couldn't load the photos of these items.")
 
     Object.assign(tool, {
-      quality: (process.env.OPENAI_IMAGE_QUALITY || '').trim() || defaultQuality(model),
+      quality: (process.env.OPENAI_IMAGE_QUALITY || '').trim() || defaultQuality(),
       size: sizeFor(imageSize(photo)),
       action: 'edit',
     })
@@ -631,7 +643,7 @@ async function startVerify(ctx) {
     input: [{ role: 'user', content }],
     text: { format: { type: 'json_schema', name: 'tryon_review', schema: VERIFY_SCHEMA, strict: true } },
   }
-  const reasoning = verifyReasoning(model)
+  const reasoning = tryonReasoning(model)
   if (reasoning) request.reasoning = reasoning
   return createResponse(request, model)
 }

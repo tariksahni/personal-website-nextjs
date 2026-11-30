@@ -200,10 +200,10 @@ export default function TryOnSheet({ outfit, itemIds, onClose, onGoToMe }) {
           <Spinner light className="tw-w-9 tw-h-9" />
           <p className="tw-mt-4 tw-font-serif tw-text-xl">{st.stage || 'Generating…'}</p>
           <p className="tw-mt-1 tw-text-sm tw-text-stone-400">
-            Photo {slot} · usually 2–4 min (checked against your photo) · {elapsed}s
+            Photo {slot} · usually 1–2 min (checked against your photo) · {elapsed}s
           </p>
           <p className="tw-mt-4 tw-max-w-xs tw-text-xs tw-leading-relaxed tw-text-stone-500">
-            You can close this — the result will appear in My looks (Me tab) when it&apos;s ready.
+            Keep this screen open. If you close it, it pauses and carries on when you open this look again.
           </p>
         </div>
       )
