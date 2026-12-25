@@ -6,6 +6,7 @@ import { localDate } from 'Lib/wardrobe/api'
 import TodayTab from 'Components/wardrobe/TodayTab'
 import ClosetTab from 'Components/wardrobe/ClosetTab'
 import MeTab from 'Components/wardrobe/MeTab'
+import TripsTab from 'Components/wardrobe/TripsTab'
 import { useSignedUrls } from 'Components/wardrobe/useSignedUrls'
 import { ErrorBanner, Spinner } from 'Components/wardrobe/ui'
 
@@ -22,6 +23,12 @@ const TABS = [
     id: 'closet',
     label: 'Closet',
     icon: 'M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z',
+  },
+  {
+    id: 'trips',
+    label: 'Trips',
+    // paper plane (✈️)
+    icon: 'M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5',
   },
   {
     id: 'me',
@@ -149,6 +156,7 @@ export default function Wardrobe() {
         {tab === 'closet' && (
           <ClosetTab items={items} urls={urls} loading={itemsLoading} onItemsChange={setItems} onStyleItem={styleItem} />
         )}
+        {tab === 'trips' && <TripsTab items={items} urls={urls} itemsLoading={itemsLoading} onGoToMe={() => selectTab('me')} />}
         {tab === 'me' && <MeTab />}
       </main>
 
@@ -157,7 +165,7 @@ export default function Wardrobe() {
         className="tw-fixed tw-inset-x-0 tw-bottom-0 tw-z-30 tw-border-0 tw-border-t tw-border-solid tw-border-stone-200 tw-bg-white/95 tw-backdrop-blur"
         style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
       >
-        <div className="tw-mx-auto tw-grid tw-max-w-md tw-grid-cols-3">
+        <div className="tw-mx-auto tw-grid tw-max-w-md tw-grid-cols-4">
           {TABS.map((t) => {
             const on = tab === t.id
             return (

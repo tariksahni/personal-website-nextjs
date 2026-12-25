@@ -13,6 +13,13 @@
 //   {ownerId}/jobs/{jobId}.result.json   { type, result, finishedAt }      (makes status idempotent)
 //   {ownerId}/jobs/{jobId}.error.json    { error, code, at }
 // jobId = 32 random hex chars (crypto). Result/error files older than a day are cleaned up on later starts.
+//
+// Follow-up rounds (e.g. the trip planner's repair pass): job.finish() may return continueWith({ request, ctx,
+// fallback }). The status call then starts a second background response chained with previous_response_id (the
+// model keeps the closet photos in context), rewrites the pending file { responseId: <new>, chain: [<old>, ...] }
+// and reports "pending"; the chained responses are DELETEd when the job finally ends. If the follow-up can't be
+// started, `fallback` is saved as the result. If too little of the 10s budget is left, the status call just
+// reports "pending" and the next poll redoes finish() (which must therefore be side-effect free when continuing).
 const crypto = require('crypto')
 const { HttpError } = require('./http')
 const { storageClient } = require('./storage')
@@ -29,6 +36,9 @@ const JOB_ID_RE = /^[0-9a-f]{32}$/
 const RESPONSE_ID_RE = /^[A-Za-z0-9_-]{1,200}$/
 const MAX_JOB_MS = 15 * 60 * 1000 // a job still running after this is cancelled
 const KEEP_FILES_MS = 24 * 60 * 60 * 1000
+const STATUS_BUDGET_MS = 8500 // stay well under Netlify's 10s sync limit
+const MIN_CONTINUE_MS = 2500 // don't start a follow-up response with less time than this left
+const MAX_CHAIN = 3
 
 function stylistModel() {
   return (process.env.OPENAI_STYLIST_MODEL || '').trim() || DEFAULT_MODEL
@@ -84,9 +94,9 @@ function mapOpenAIError(status, err, model) {
   return { status: 502, code: code || `http_${status}`, message: `The AI request failed (OpenAI ${status}).` }
 }
 
-async function openai(method, path, body) {
+async function openai(method, path, body, timeoutMs = OPENAI_TIMEOUT_MS) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), OPENAI_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     return await fetch(`${OPENAI_RESPONSES_URL}${path}`, {
       method,
@@ -158,6 +168,12 @@ async function saveError(store, p, code, message) {
   }
 }
 
+/** Valid previous (chained) response ids stored in a pending file. */
+function chainOf(pending) {
+  const c = pending && Array.isArray(pending.chain) ? pending.chain : []
+  return c.filter((id) => typeof id === 'string' && RESPONSE_ID_RE.test(id)).slice(0, MAX_CHAIN)
+}
+
 const stamp = (o) => Date.parse((o && (o.updated_at || o.created_at)) || '') || 0
 
 // Best effort, bounded: drop day-old result/error files; cancel + delete stale (abandoned) OpenAI responses.
@@ -178,6 +194,7 @@ async function cleanup(store, ownerId) {
           await cancelResponse(id)
           await deleteResponse(id)
         }
+        await Promise.all(chainOf(pending).map(deleteResponse))
       })
     )
     const remove = old.concat(stale).map((o) => `${dir}/${o.name}`)
@@ -246,6 +263,24 @@ function failureOf(resp) {
 
 // ---------------------------------------------------------------- start / status
 
+/** Returned by job.finish() to run one more (chained) model round instead of finishing. */
+class JobContinuation {
+  constructor({ request, ctx, fallback }) {
+    this.request = request
+    this.ctx = ctx
+    this.fallback = fallback
+  }
+}
+const continueWith = (opts) => new JobContinuation(opts)
+
+/** Model/background/store/reasoning added to every request. */
+function baseRequest() {
+  const model = stylistModel()
+  const request = { model, background: true, store: true } // store keeps it pollable; DELETEd once read
+  const reasoning = reasoningFor(model)
+  return { model, request, reasoning }
+}
+
 /**
  * jobTypes: { [type]: { prepare(session, params) → { request, ctx, params }, finish(session, job, parsed) → result } }
  * request = { instructions, input, text?, max_output_tokens? } (model/background/store/reasoning are added here).
@@ -262,15 +297,10 @@ async function startJob(session, body, jobTypes) {
   const cleaning = cleanup(store, ownerId)
 
   const prepared = await handler.prepare(session, params)
-  const model = stylistModel()
-  const request = {
-    model,
-    background: true,
-    store: true, // keeps the response pollable beyond ~10 min; DELETEd as soon as we read the result
-    ...prepared.request,
-  }
-  const reasoning = reasoningFor(model)
-  if (reasoning) request.reasoning = reasoning
+  const base = baseRequest()
+  const model = base.model
+  const request = { ...base.request, ...prepared.request } // store: true keeps it pollable beyond ~10 min
+  if (base.reasoning) request.reasoning = base.reasoning
 
   const res = await openai('POST', '', request)
   if (!res.ok) {
@@ -304,6 +334,7 @@ async function startJob(session, body, jobTypes) {
 }
 
 async function statusJob(session, body, jobTypes) {
+  const t0 = Date.now()
   const jobId = typeof body.jobId === 'string' ? body.jobId.trim().toLowerCase() : ''
   if (!JOB_ID_RE.test(jobId)) throw new HttpError(400, 'Invalid job id.')
   requireOpenAIKey()
@@ -324,6 +355,7 @@ async function statusJob(session, body, jobTypes) {
     return (await finished()) || { status: 'error', jobId, error: "This request wasn't found or has expired. Please try again." }
   }
   const responseId = typeof pending.responseId === 'string' ? pending.responseId : ''
+  const chain = chainOf(pending)
   const handler = jobTypes[pending.type]
   const fail = async (code, message, { cancel = false } = {}) => {
     console.error(`[wardrobe] job ${pending.type || '?'} failed (${code})`)
@@ -333,6 +365,7 @@ async function statusJob(session, body, jobTypes) {
       if (cancel) await cancelResponse(responseId)
       await deleteResponse(responseId)
     }
+    await Promise.all(chain.map(deleteResponse))
     return { status: 'error', jobId, error: message }
   }
   if (!RESPONSE_ID_RE.test(responseId) || !handler) return fail('corrupt', 'This request is broken. Please try again.')
@@ -378,6 +411,11 @@ async function statusJob(session, body, jobTypes) {
     const message = e && e.statusCode ? e.message : 'Could not use the AI answer. Please try again.'
     return fail((e && e.code) || 'finish_failed', message)
   }
+  if (result instanceof JobContinuation) {
+    const next = await startContinuation(store, p, pending, responseId, chain, result, t0)
+    if (next === 'pending') return { status: 'pending', jobId }
+    result = next // the follow-up couldn't start: use the fallback result
+  }
   try {
     await store.upload(p.result, JSON.stringify({ type: pending.type, result, finishedAt: new Date().toISOString() }), 'application/json')
   } catch (e) {
@@ -385,12 +423,53 @@ async function statusJob(session, body, jobTypes) {
   }
   await store.remove([p.pending, p.err])
   await deleteResponse(responseId)
+  await Promise.all(chain.map(deleteResponse))
   return { status: 'done', jobId, type: pending.type, result }
+}
+
+// Starts the chained follow-up response and swaps the pending file over to it.
+// Returns 'pending' (started, or no time left: the next poll retries) or the fallback result.
+async function startContinuation(store, p, pending, responseId, chain, cont, t0) {
+  if (chain.length >= MAX_CHAIN) return cont.fallback
+  const left = STATUS_BUDGET_MS - (Date.now() - t0)
+  if (left < MIN_CONTINUE_MS) return 'pending'
+  const base = baseRequest()
+  const request = { ...base.request, previous_response_id: responseId, ...cont.request }
+  if (base.reasoning) request.reasoning = base.reasoning
+  let created = null
+  try {
+    const res = await openai('POST', '', request, Math.min(OPENAI_TIMEOUT_MS, left - 800))
+    if (res.ok) created = await readJson(res)
+    else console.error(`[wardrobe] openai follow-up (${pending.type}) -> ${res.status}`)
+  } catch (e) {
+    console.error(`[wardrobe] openai follow-up (${pending.type}) failed`)
+  }
+  if (!created || typeof created.id !== 'string' || !RESPONSE_ID_RE.test(created.id)) return cont.fallback
+  try {
+    await store.upload(
+      p.pending,
+      JSON.stringify({
+        responseId: created.id,
+        chain: chain.concat(responseId),
+        type: pending.type,
+        params: pending.params || {},
+        ctx: cont.ctx || {},
+        startedAt: new Date().toISOString(),
+      }),
+      'application/json'
+    )
+  } catch (e) {
+    await cancelResponse(created.id)
+    await deleteResponse(created.id)
+    return cont.fallback
+  }
+  return 'pending'
 }
 
 module.exports = {
   startJob,
   statusJob,
+  continueWith,
   stylistModel,
   reasoningFor,
   mapOpenAIError,

@@ -139,11 +139,14 @@ function label(i, sid, extra) {
   return `${sid}: ${i.category} — ${describe(i)}${bits ? ` · ${bits}` : ''}.${desc}${extra ? ` ${extra}` : ''}`
 }
 
+// Shared with the trip planner (_lib/trip.js).
+const FIT_RULE = '- The user never tucks in tops and has a slightly fuller stomach: never suggest tucking (no "tucked", "half-tuck", "French tuck"). Prefer tops that drape comfortably over the midsection: straight or slightly curved hems that end around the hip, regular or relaxed fits, structured fabrics (oxford, linen, heavier cotton, piqué), overshirts and open layers. Avoid clingy thin jersey, cropped or boxy-short tops and very long shirttails worn untucked when better options exist.'
+
 const INSTRUCTIONS = `You are a talented personal stylist with a sharp eye for colour, texture and fit, putting together outfits from the user's OWN closet. You can SEE a photo of every closet item; each photo is preceded by its id and tags. Trust the photo over the tags when they disagree (true colour, fabric, texture, collar, fit, hem length).
 Hard rules:
 - Use only item ids from the closet list. Each outfit has exactly one "top" and exactly one "bottom", exactly one "shoes" item if any shoes are listed, at most one "outerwear" item (follow the jacket rule in the request), and at most two "accessory" items.
 - Use a DIFFERENT top in every outfit when the closet allows; vary bottoms and shoes too. Never repeat a combination listed under "Already shown".
-- The user never tucks in tops and has a slightly fuller stomach: never suggest tucking (no "tucked", "half-tuck", "French tuck"). Prefer tops that drape comfortably over the midsection: straight or slightly curved hems that end around the hip, regular or relaxed fits, structured fabrics (oxford, linen, heavier cotton, piqué), overshirts and open layers. Avoid clingy thin jersey, cropped or boxy-short tops and very long shirttails worn untucked when better options exist.
+${FIT_RULE}
 How to style:
 - Build each outfit deliberately: coherent colour story (tonal, complementary or one accent colour), balanced texture (e.g. crisp shirt with soft chinos, knit with denim), matching formality across the pieces, shoes that suit the bottoms, and proportions that flatter (untucked top length vs. rise of the bottoms).
 - Respect the user's profile, notes and recent wear (don't repeat yesterday's look).
@@ -423,4 +426,21 @@ async function finish(session, job, parsed) {
   return { ...payload, mode: params.mode, note, saved }
 }
 
-module.exports = { prepare, finish, applyTopCooldown, validateOutfits, parseParams, imageDetail, INSTRUCTIONS }
+module.exports = {
+  prepare,
+  finish,
+  applyTopCooldown,
+  validateOutfits,
+  parseParams,
+  imageDetail,
+  INSTRUCTIONS,
+  // shared helpers (used by _lib/trip.js)
+  FIT_RULE,
+  UUID_RE,
+  SIGN_TTL,
+  addDays,
+  validDate,
+  shuffle,
+  describe,
+  label,
+}

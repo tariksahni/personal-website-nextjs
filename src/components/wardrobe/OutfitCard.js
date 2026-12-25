@@ -63,6 +63,7 @@ function PieceViewer({ pieces, index, urls, onIndex, onClose }) {
  * previewPhoto: 1 | 2 = owner photo for the auto preview, null = no owner photo (hint), undefined = no picture.
  * previewRefresh: bump to re-check the picture (e.g. after the try-on sheet closes).
  * onTryOn(itemIds, photo?) opens the full try-on (photo given when opened from the picture).
+ * onWear: omit to hide the "Wearing this" button (e.g. trip plans).
  */
 export default function OutfitCard({ outfit, itemsById, urls, worn, wornOther, busy, disabled, onWear, onTryOn, previewPhoto, previewRefresh }) {
   const pieces = (outfit.item_ids || [])
@@ -142,7 +143,7 @@ export default function OutfitCard({ outfit, itemsById, urls, worn, wornOther, b
             <span aria-hidden>✧</span> Try it on
           </button>
         )}
-        {worn ? (
+        {!onWear ? null : worn ? (
           <div className="tw-flex tw-min-h-[44px] tw-items-center tw-justify-center tw-gap-2 tw-rounded-xl tw-bg-emerald-600 tw-text-[15px] tw-font-medium tw-text-white">
             <span aria-hidden>✓</span> Wearing today
           </div>

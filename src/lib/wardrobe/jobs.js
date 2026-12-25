@@ -44,7 +44,8 @@ export async function pollJob(jobId, { intervalMs = DEFAULT_INTERVAL_MS, timeout
     if (res.status === 'done') return res.result
     if (res.status === 'error') throw new Error(res.error || 'The AI request failed. Please try again.')
   }
-  throw new Error('The stylist is taking longer than 5 minutes. Please try again.')
+  const mins = Math.round(timeoutMs / 60000)
+  throw new Error(`The stylist is taking longer than ${mins} minute${mins === 1 ? '' : 's'}. Please try again.`)
 }
 
 /** startJob + pollJob. */

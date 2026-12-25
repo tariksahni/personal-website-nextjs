@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { localDate } from 'Lib/wardrobe/api'
 import { getSuggestions, getWearLog, logWear } from 'Lib/wardrobe/data'
 import { startJob, pollJob, rememberJob, forgetJob, recallJob } from 'Lib/wardrobe/jobs'
-import { PHOTO_SLOTS, getOwnerPhotos } from 'Lib/wardrobe/tryon'
 import OutfitCard from './OutfitCard'
 import BuildAround from './BuildAround'
 import TryOnSheet from './TryOnSheet'
+import { usePreviewPhoto, PhotoSwitch } from './PreviewPhoto'
 import { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, CARD, INPUT, Spinner, ErrorBanner, Notice, SectionTitle, StylistWorking } from './ui'
 
 const SECTIONS = [
@@ -14,7 +14,6 @@ const SECTIONS = [
 ]
 
 const REQUEST_KEY = 'wardrobe.request'
-const PREVIEW_PHOTO_KEY = 'wardrobe.previewPhoto'
 const MAX_REQUEST = 500
 const MAX_AVOID = 30
 const RESUMABLE = ['office', 'special', 'request']
@@ -84,45 +83,11 @@ export default function TodayTab({ items, urls, itemsLoading, onGoToCloset, onGo
   const [tryOn, setTryOn] = useState(null) // { outfit, itemIds, photo? }
 
   // Outfit-card pictures: which owner photo to show them on (remembered on this device), and which exist.
-  const [photoPref, setPhotoPref] = useState(1)
-  const [ownerPhotos, setOwnerPhotos] = useState(null) // { 1: bool, 2: bool } once checked
-  const [looksVersion, setLooksVersion] = useState(0) // bumped when the try-on sheet closes → cards re-check
-  useEffect(() => {
-    try {
-      if (window.localStorage.getItem(PREVIEW_PHOTO_KEY) === '2') setPhotoPref(2)
-    } catch (e) {
-      // storage unavailable
-    }
-    let cancelled = false
-    getOwnerPhotos()
-      .then((ph) => {
-        if (!cancelled) setOwnerPhotos({ 1: !!ph[1], 2: !!ph[2] })
-      })
-      .catch(() => {
-        // unknown: cards show no picture rather than a wrong hint
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
-  const choosePhotoPref = (slot) => {
-    setPhotoPref(slot)
-    try {
-      window.localStorage.setItem(PREVIEW_PHOTO_KEY, String(slot))
-    } catch (e) {
-      // storage unavailable
-    }
-  }
-  // undefined = still checking (no picture yet); null = no owner photo (cards show a hint); else 1 | 2.
-  let previewPhoto
-  if (ownerPhotos) {
-    const other = photoPref === 2 ? 1 : 2
-    previewPhoto = ownerPhotos[photoPref] ? photoPref : ownerPhotos[other] ? other : null
-  }
+  const { ownerPhotos, previewPhoto, choosePhotoPref, looksVersion, bumpLooks } = usePreviewPhoto()
   const openTryOn = (outfit) => (itemIds, photo) => setTryOn({ outfit, itemIds, photo })
   const closeTryOn = () => {
     setTryOn(null)
-    setLooksVersion((v) => v + 1)
+    bumpLooks()
   }
 
   const itemsById = useMemo(() => {
@@ -442,31 +407,7 @@ export default function TodayTab({ items, urls, itemsLoading, onGoToCloset, onGo
               />
             </span>
           </button>
-          {ownerPhotos && (ownerPhotos[1] || ownerPhotos[2]) && (
-            <div className="tw-flex tw-min-h-[44px] tw-items-center tw-justify-between tw-gap-3 tw-px-1">
-              <span id="wd-preview-photo" className="tw-text-[15px] tw-text-stone-800">
-                Pictures on
-              </span>
-              <div role="radiogroup" aria-labelledby="wd-preview-photo" className="tw-flex tw-gap-1 tw-rounded-full tw-bg-stone-200/70 tw-p-1">
-                {PHOTO_SLOTS.map((slot) => (
-                  <button
-                    key={slot}
-                    type="button"
-                    role="radio"
-                    aria-checked={previewPhoto === slot}
-                    disabled={!ownerPhotos[slot]}
-                    title={ownerPhotos[slot] ? undefined : `Add Photo ${slot} in Me first`}
-                    onClick={() => choosePhotoPref(slot)}
-                    className={`tw-m-0 tw-min-h-[32px] tw-px-3 tw-rounded-full tw-border-0 focus:tw-border-0 tw-text-sm tw-font-medium tw-cursor-pointer disabled:tw-cursor-not-allowed disabled:tw-opacity-40 ${
-                      previewPhoto === slot ? 'tw-bg-white tw-text-stone-900 tw-shadow-sm' : 'tw-bg-transparent tw-text-stone-500'
-                    }`}
-                  >
-                    Photo {slot}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+          <PhotoSwitch ownerPhotos={ownerPhotos} previewPhoto={previewPhoto} onChoose={choosePhotoPref} />
           <button type="button" onClick={suggestBoth} disabled={mainPending} className={`${hasMain ? BTN_SECONDARY : BTN_PRIMARY} tw-w-full`}>
             {mainPending ? <Spinner light={!hasMain} className="tw-w-4 tw-h-4" /> : <span aria-hidden>{hasMain ? '↻' : '✦'}</span>}
             {mainPending ? 'Styling…' : hasMain ? 'Refresh — show new outfits' : 'Suggest office outfits'}
