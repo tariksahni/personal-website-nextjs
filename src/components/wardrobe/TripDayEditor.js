@@ -353,7 +353,7 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
         )}
 
         <section className={`${CARD} tw-overflow-hidden`}>
-          {SLOT_ORDER.map((slot) => {
+          {SLOT_ORDER.filter((slot) => !(trip.noJacket && slot === 'outerwear')).map((slot) => {
             const pieces = slots[slot]
             return (
               <div key={slot} className="tw-flex tw-items-center tw-gap-3 tw-border-0 tw-border-b tw-border-solid tw-border-stone-100 tw-px-3 tw-py-2.5 last:tw-border-b-0">

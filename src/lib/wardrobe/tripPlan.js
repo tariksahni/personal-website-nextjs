@@ -70,7 +70,21 @@ export function buildTripJobParams(trip, { onlyDates, keep, includeGuidance } = 
     if (Object.keys(k).length) params.keep = k
   }
   if (typeof includeGuidance === 'boolean') params.includeGuidance = includeGuidance
+  if (trip.noJacket) params.noJacket = true
   return params
+}
+
+/** Trip with every jacket (outerwear) removed from its day and evening outfits — for "Include jackets" off. */
+export function stripJackets(trip, itemsById) {
+  const strip = (o) => {
+    if (!o || !Array.isArray(o.itemIds)) return o
+    const itemIds = o.itemIds.filter((id) => {
+      const it = itemsById[id] || itemsById[String(id).toLowerCase()]
+      return !it || it.category !== 'outerwear'
+    })
+    return itemIds.length === o.itemIds.length ? o : { ...o, itemIds }
+  }
+  return { ...trip, days: (trip.days || []).map((d) => ({ ...d, outfit: strip(d.outfit), eveningOutfit: strip(d.eveningOutfit) })) }
 }
 
 /** Dates the AI would plan for these params (for progress text): onlyDates, or every non-fixed day. */

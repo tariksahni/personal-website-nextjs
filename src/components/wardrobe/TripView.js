@@ -10,6 +10,7 @@ import {
   fmtMonths,
   fmtRange,
   plannedDatesOf,
+  stripJackets,
   tempRange,
   topRepeatInfo,
   unplannedDates,
@@ -18,7 +19,7 @@ import OutfitCard from './OutfitCard'
 import TryOnSheet from './TryOnSheet'
 import TripDayEditor from './TripDayEditor'
 import { usePreviewPhoto, PhotoSwitch } from './PreviewPhoto'
-import { WeatherLine } from './TripBits'
+import { WeatherLine, Toggle } from './TripBits'
 import { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, BTN_DANGER, CARD, Spinner, ErrorBanner, Notice, SectionTitle, StylistWorking, CATEGORY_LABEL } from './ui'
 
 const GROUP_LABEL = { ...CATEGORY_LABEL, accessory: 'Extras', other: 'Other' }
@@ -345,6 +346,17 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
       )}
 
       <PhotoSwitch ownerPhotos={ownerPhotos} previewPhoto={previewPhoto} onChoose={choosePhotoPref} id="wd-trip-preview-photo" />
+
+      <div className={`${CARD} tw-p-4`}>
+        <Toggle
+          on={!trip.noJacket}
+          onChange={(v) => persist(v ? { ...trip, noJacket: false } : stripJackets({ ...trip, noJacket: true }, itemsById)).catch(() => {})}
+          label="Include jackets"
+        />
+        <p className="tw-m-0 tw-mt-1 tw-text-xs tw-text-stone-500">
+          {trip.noJacket ? 'Jackets are off: removed from every day and never suggested.' : 'Turn off to remove jackets from every day.'}
+        </p>
+      </div>
 
       <section className="tw-space-y-4">
         <SectionTitle>Day by day</SectionTitle>

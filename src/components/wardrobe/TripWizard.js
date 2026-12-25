@@ -41,6 +41,7 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
   const [cityLoading, setCityLoading] = useState(false)
   const [cityError, setCityError] = useState(null)
   const [days, setDays] = useState(editing ? initialTrip.days : null)
+  const [noJacket, setNoJacket] = useState(editing ? !!initialTrip.noJacket : false)
   const [weather, setWeather] = useState({ loading: false, failed: [], signature: null, fetchedAt: null, changedDates: [] })
   const [saving, setSaving] = useState(null) // 'plan' | 'save'
   const [error, setError] = useState(null)
@@ -171,12 +172,13 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
           countryCode: base.countryCode,
           legs: base.legs,
           days,
+          noJacket,
           guidance: countryChanged ? null : initialTrip.guidance,
           weatherFetchedAt: weather.fetchedAt || initialTrip.weatherFetchedAt || null,
           pendingReplan: weather.changedDates.length ? weather.changedDates : null,
         }
       } else {
-        trip = { ...base, days, weatherFetchedAt: weather.fetchedAt }
+        trip = { ...base, days, noJacket, weatherFetchedAt: weather.fetchedAt }
       }
       const saved = await saveTrip(trip)
       onDone(saved, { plan })
@@ -406,6 +408,10 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
       {step === 'days' && days && (
         <div className="tw-space-y-3">
           <p className="tw-m-0 tw-text-sm tw-leading-relaxed tw-text-stone-500">What are you doing each day? Turn on “Evening outfit” for days you want a second look for the evening.</p>
+          <div className={`${CARD} tw-p-4`}>
+            <Toggle on={!noJacket} onChange={(v) => setNoJacket(!v)} label="Include jackets" />
+            <p className="tw-m-0 tw-mt-1 tw-text-xs tw-text-stone-500">Off: no jackets on any day — warmer tops on cool days instead.</p>
+          </div>
           {days.map((d, i) => (
             <div key={d.date} className={`${CARD} tw-p-4 tw-space-y-3`}>
               <div>

@@ -169,7 +169,8 @@ function parseParams(p) {
   for (const d of targets) if (fixed[d]) throw bad(`${d} is fixed; it can't also be re-planned.`)
   const includeGuidance = typeof p.includeGuidance === 'boolean' ? p.includeGuidance : !onlyDates
   if (!targets.length && !includeGuidance) throw bad('Nothing to plan: every day is fixed.')
-  return { country, days, onlyDates, fixed, keep, targets, includeGuidance }
+  const noJacket = p.noJacket === true
+  return { country, days, onlyDates, fixed, keep, targets, includeGuidance, noJacket }
 }
 
 // ---------------------------------------------------------------- weather helpers
@@ -406,7 +407,7 @@ function dayLines(params, ctx) {
     }
     const keep = (params.keep[d.date] || []).map((id) => ctx.short[id]).filter(Boolean)
     lines.push(
-      `${head}${isColdOrRainy(d.weather) ? ' · JACKET needed' : ''}${d.evening ? ' · EVENING outfit too' : ''}${keep.length ? ` · KEEP: ${keep.join(', ')}` : ''}`
+      `${head}${isColdOrRainy(d.weather) && !ctx.noJacket ? ' · JACKET needed' : ''}${d.evening ? ' · EVENING outfit too' : ''}${keep.length ? ` · KEEP: ${keep.join(', ')}` : ''}`
     )
   }
   return lines
@@ -418,10 +419,20 @@ async function prepare(session, rawParams) {
   const params = parseParams(rawParams)
   const ownerId = session.ownerId || session.user.id
   const rest = restClient(session)
-  const [items, profiles] = await Promise.all([
+  const [allItems, profiles] = await Promise.all([
     rest.get('wardrobe_items?select=id,image_path,category,subcategory,colors,pattern,formality,seasons,description&category=not.is.null'),
     rest.get('wardrobe_profile?select=profile_text,notes&limit=1'),
   ])
+  // noJacket: the owner switched jackets off for this trip — outerwear is hidden from the model and dropped from
+  // keep / fixed, so no plan can contain it.
+  const items = params.noJacket ? allItems.filter((i) => i.category !== 'outerwear') : allItems
+  if (params.noJacket) {
+    const outer = new Set(allItems.filter((i) => i.category === 'outerwear').map((i) => String(i.id).toLowerCase()))
+    for (const date of Object.keys(params.keep)) {
+      params.keep[date] = params.keep[date].filter((id) => !outer.has(id))
+      if (!params.keep[date].length) delete params.keep[date]
+    }
+  }
   if (!items.some((i) => i.category === 'top') || !items.some((i) => i.category === 'bottom')) {
     throw new HttpError(422, 'Add at least one top and one bottom to your closet first.')
   }
@@ -471,6 +482,7 @@ async function prepare(session, rawParams) {
     repeatsAllowed: Math.max(0, daysCounted - tops),
     strictEvening: tops >= daysCounted + eveningCount,
     hasOuterwear: items.some((i) => i.category === 'outerwear'),
+    noJacket: params.noJacket,
     dayInfo,
     keep,
     fixed,
@@ -486,7 +498,11 @@ async function prepare(session, rawParams) {
     `Trip to ${params.country} (${cities.join(', ')}), ${first} to ${last}.`,
     params.targets.length ? `Plan ${params.targets.length} day(s): ${params.targets.join(', ')}.` : 'No days to plan this time (all fixed) — only the guidance.',
     topsRule(ctx),
-    ctx.hasOuterwear ? 'Days marked JACKET need one outerwear piece.' : 'The closet has no outerwear: suggest warmer layers instead and say so in "note".',
+    params.noJacket
+      ? 'No jackets on this trip (my choice): never include an "outerwear" item. On cool or rainy days choose warmer tops, long sleeves and closed shoes instead.'
+      : ctx.hasOuterwear
+        ? 'Days marked JACKET need one outerwear piece.'
+        : 'The closet has no outerwear: suggest warmer layers instead and say so in "note".',
     `Days (date · city · activity · weather):\n${dayLines(params, ctx).join('\n')}`,
     params.includeGuidance
       ? `Guidance: "summary" — 2-3 sentences on what to wear in ${params.country} for these dates and plans (climate, culture, dress codes for the activities). "pack" — up to 8 short tips on what to bring from this closet (types/colours, not ids). "avoid" — up to 5 short things not to wear or bring. Mention clear gaps in the closet, without shopping links.`
