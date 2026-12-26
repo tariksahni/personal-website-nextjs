@@ -12,13 +12,27 @@ const GROUPS = [
   ['accessory', 'Extras'],
 ]
 
+const COUNT_WORDS = [
+  ['top', 'top', 'tops'],
+  ['bottom', 'bottom', 'bottoms'],
+  ['outerwear', 'jacket', 'jackets'],
+  ['shoes', 'shoes', 'shoes'],
+  ['accessory', 'extra', 'extras'],
+]
+const countsText = (counts) =>
+  COUNT_WORDS.filter(([c]) => counts[c] > 0)
+    .map(([c, one, many]) => `${counts[c]} ${counts[c] === 1 ? one : many}`)
+    .join(' · ')
+
 const itemName = (it) => it.subcategory || CATEGORY_LABEL[it.category] || 'Item'
 
 /**
  * items: closet rows; urls: signed photo urls by image_path; days: trip length (for the tops hint);
  * noJacket: hides the Jackets group (and doesn't count picked jackets).
+ * countsOnly: just "N pieces picked · 3 tops · 2 bottoms" — no tops-vs-days hint and no "needs a top" problem
+ * (used by "My own plan" trips, where the owner builds every outfit).
  */
-export default function PackPicker({ items, urls, selected, onChange, days, noJacket }) {
+export default function PackPicker({ items, urls, selected, onChange, days, noJacket, countsOnly }) {
   const picked = useMemo(() => new Set(selected || []), [selected])
   const summary = packSummary(selected, items, { days, noJacket })
   const groups = GROUPS.filter(([cat]) => !(noJacket && cat === 'outerwear'))
@@ -38,10 +52,11 @@ export default function PackPicker({ items, urls, selected, onChange, days, noJa
     <div className="tw-space-y-5">
       <div className="tw-rounded-xl tw-border tw-border-solid tw-border-stone-200 tw-bg-white tw-px-4 tw-py-3" aria-live="polite">
         <p className="tw-m-0 tw-text-sm tw-font-medium tw-text-stone-900">
-          {summary.total} piece{summary.total === 1 ? '' : 's'} picked{summary.hint ? ` · ${summary.hint}` : ''}
+          {summary.total} piece{summary.total === 1 ? '' : 's'} picked
+          {countsOnly ? (countsText(summary.counts) ? ` · ${countsText(summary.counts)}` : '') : summary.hint ? ` · ${summary.hint}` : ''}
         </p>
-        {summary.repeatHint && <p className="tw-m-0 tw-mt-0.5 tw-text-sm tw-text-amber-700">{summary.repeatHint}</p>}
-        {summary.problem && <p className="tw-m-0 tw-mt-0.5 tw-text-sm tw-text-rose-700">{summary.problem}</p>}
+        {!countsOnly && summary.repeatHint && <p className="tw-m-0 tw-mt-0.5 tw-text-sm tw-text-amber-700">{summary.repeatHint}</p>}
+        {!countsOnly && summary.problem && <p className="tw-m-0 tw-mt-0.5 tw-text-sm tw-text-rose-700">{summary.problem}</p>}
       </div>
 
       {groups.map(({ cat, label, list }) => {

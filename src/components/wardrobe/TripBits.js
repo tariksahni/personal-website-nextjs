@@ -1,5 +1,5 @@
 // Small shared pieces for the Trips screens (wizard, trip view, day editor).
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { weatherLabel } from 'Lib/wardrobe/weather'
 import { BTN_GHOST } from './ui'
 
@@ -111,4 +111,28 @@ export function Sheet({ label, onClose, locked, children }) {
       </div>
     </div>
   )
+}
+
+/** Renders children(visible) — visible turns true once the box comes near the screen (and stays true). */
+export function WhenVisible({ children }) {
+  const ref = useRef(null)
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    if (visible) return undefined
+    if (typeof IntersectionObserver === 'undefined') {
+      setVisible(true)
+      return undefined
+    }
+    const el = ref.current
+    if (!el) return undefined
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setVisible(true)
+      },
+      { rootMargin: '300px 0px' }
+    )
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [visible])
+  return <div ref={ref}>{children(visible)}</div>
 }

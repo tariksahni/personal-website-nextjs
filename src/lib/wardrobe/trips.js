@@ -12,11 +12,15 @@
 //                               older trips = whole closet), noJacket?: boolean,
 //   packed: { [itemId]: true }, createdAt, updatedAt, weatherFetchedAt }
 //
+// kind: absent = this AI-planned kind ('planned'); 'manual' = "My own plan" (no legs/weather/country — see
+// manualTrip.js for its shape). saveTrip validates each kind with its own rules.
+//
 // Pure helpers (buildDays, validateLegs, packingList, needsWeatherRefresh, applyWeather, newTrip) don't touch
 // Supabase; the CRUD functions (listTrips, loadTrip, saveTrip, deleteTrip) do.
 import { supabase } from 'Lib/supabase'
 import { BUCKET, CATEGORIES, getOwnerId } from './data'
 import { addDays, daysBetween, isForecastRange, isISODate, todayISO, weatherChanged } from './weather'
+import { isManual, validateManualTrip } from './manualTrip'
 
 export const MAX_TRIP_DAYS = 30
 export const MAX_LEGS = 8
@@ -280,9 +284,15 @@ export function packingList(trip, items = []) {
 
 // ---------------------------------------------------------------- CRUD (Supabase storage)
 
-/** Throws when a trip breaks the limits (≤ 30 days, ≤ 8 legs) or is malformed. */
+/** Throws when a trip breaks the limits (≤ 30 days, ≤ 8 legs) or is malformed. Manual trips: manualTrip.js rules. */
 function checkTrip(trip) {
   if (!trip || typeof trip !== 'object') throw new Error('Nothing to save.')
+  if (isManual(trip)) {
+    const err = validateManualTrip(trip)
+    if (err) throw new Error(err)
+    return
+  }
+  if (trip.kind !== undefined && trip.kind !== 'planned') throw new Error('Unknown kind of trip.')
   if (!Array.isArray(trip.legs) || trip.legs.length === 0) throw new Error('Add at least one city.')
   if (trip.legs.length > MAX_LEGS) throw new Error(`A trip can have at most ${MAX_LEGS} cities.`)
   if (!Array.isArray(trip.days) || trip.days.length === 0) throw new Error('This trip has no days.')
@@ -323,7 +333,9 @@ export async function listTrips() {
   if (error) throw fail(error, 'Could not load your trips.')
   const files = (data || []).filter((o) => /\.json$/.test(o.name) && ID_RE.test(o.name.replace(/\.json$/, '')))
   const trips = await Promise.all(files.map(async (o) => (await readJSON(`${uid}/trips/${o.name}`)).json || null))
-  const start = (t) => (t.days && t.days[0] && t.days[0].date) || (t.legs && t.legs[0] && t.legs[0].from) || ''
+  // Manual trips have no dates: they sort by the day they were created.
+  const start = (t) =>
+    isManual(t) ? t.startDate || String(t.createdAt || '').slice(0, 10) : (t.days && t.days[0] && t.days[0].date) || (t.legs && t.legs[0] && t.legs[0].from) || ''
   return trips.filter((t) => t && t.id).sort((a, b) => (start(a) < start(b) ? 1 : start(a) > start(b) ? -1 : 0))
 }
 

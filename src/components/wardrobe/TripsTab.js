@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { flagEmoji } from 'Lib/wardrobe/weather'
 import { deleteTrip, listTrips } from 'Lib/wardrobe/trips'
 import { fmtRange, tempRange, unplannedDates } from 'Lib/wardrobe/tripPlan'
+import { isManual, manualSummary, outfitCount } from 'Lib/wardrobe/manualTrip'
 import TripWizard from './TripWizard'
 import TripView from './TripView'
+import ManualTripSetup from './ManualTripSetup'
+import ManualTripView from './ManualTripView'
 import { BTN_PRIMARY, BTN_GHOST, CARD, Spinner, ErrorBanner } from './ui'
 
 const OPEN_KEY = 'wardrobe.openTrip'
@@ -25,12 +28,17 @@ function recallOpen() {
   }
 }
 
-/** Trips: list of saved trips → new/edit trip wizard → one trip's plan. */
+/**
+ * Trips: list of saved trips → "New trip": "Plan it for me" (wizard → AI plan) or "My own plan" (setup → the owner
+ * builds every outfit) → one trip.
+ */
 export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
   const [trips, setTrips] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-  const [mode, setMode] = useState({ view: 'list' }) // list | wizard { trip? } | trip { trip, autoPlan, packChanged }
+  // list | wizard { trip? } | trip { trip, autoPlan, packChanged } | manualSetup | manual { trip }
+  const [mode, setMode] = useState({ view: 'list' })
+  const [choosing, setChoosing] = useState(false) // "New trip" → two choices
   const [deleting, setDeleting] = useState(null)
 
   const itemsById = useMemo(() => {
@@ -51,7 +59,7 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
         // Re-open the trip that was open before switching tabs (so a running plan resumes).
         const openId = reopen ? recallOpen() : null
         const t = openId && list.find((x) => x.id === openId)
-        if (t) setMode({ view: 'trip', trip: t, autoPlan: false })
+        if (t) setMode(isManual(t) ? { view: 'manual', trip: t } : { view: 'trip', trip: t, autoPlan: false })
       })
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false))
@@ -66,7 +74,12 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
   }
   const openTrip = (trip, autoPlan = false, packChanged = false) => {
     rememberOpen(trip.id)
-    setMode({ view: 'trip', trip, autoPlan, packChanged })
+    setMode(isManual(trip) ? { view: 'manual', trip } : { view: 'trip', trip, autoPlan, packChanged })
+    scrollTop()
+  }
+  const startNew = (view) => {
+    setChoosing(false)
+    setMode({ view })
     scrollTop()
   }
   const backToList = () => {
@@ -102,6 +115,26 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
     )
   }
 
+  if (mode.view === 'manualSetup') {
+    return <ManualTripSetup items={items} urls={urls} itemsLoading={itemsLoading} onCancel={backToList} onDone={(saved) => openTrip(saved)} />
+  }
+
+  if (mode.view === 'manual') {
+    return (
+      <ManualTripView
+        key={mode.trip.id}
+        initialTrip={mode.trip}
+        items={items}
+        itemsById={itemsById}
+        urls={urls}
+        itemsLoading={itemsLoading}
+        onBack={backToList}
+        onDeleted={backToList}
+        onGoToMe={onGoToMe}
+      />
+    )
+  }
+
   if (mode.view === 'trip') {
     return (
       <TripView
@@ -131,20 +164,36 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
         <p className="tw-text-xs tw-font-semibold tw-uppercase tw-tracking-wider tw-text-stone-400">Travel</p>
         <h2 className="tw-m-0 tw-mt-1 tw-font-serif tw-text-[28px] tw-font-normal tw-leading-tight tw-text-stone-900">Trips</h2>
         <p className="tw-m-0 tw-mt-1 tw-text-sm tw-leading-relaxed tw-text-stone-500">
-          Plan what to wear on a trip: weather for each day, an outfit per day from your closet, and a packing list.
+          Plan what to wear on a trip — let the AI plan it from the weather, or choose every outfit yourself — with a packing list.
         </p>
       </div>
 
-      <button
-        type="button"
-        onClick={() => {
-          setMode({ view: 'wizard' })
-          scrollTop()
-        }}
-        className={`${BTN_PRIMARY} tw-w-full`}
-      >
+      <button type="button" onClick={() => setChoosing((v) => !v)} aria-expanded={choosing} className={`${BTN_PRIMARY} tw-w-full`}>
         <span aria-hidden>✈️</span> New trip
       </button>
+      {choosing && (
+        <div className="tw-grid tw-gap-3" role="group" aria-label="What kind of trip?">
+          {[
+            ['wizard', '✦', 'Plan it for me', 'Country, cities and dates → weather for each day, and the AI plans an outfit per day from the clothes you pick.'],
+            ['manualSetup', '✎', 'My own plan', 'Just the number of days. You choose every outfit yourself — as many per day as you like — and the AI can suggest ideas.'],
+          ].map(([view, icon, title, text]) => (
+            <button
+              key={view}
+              type="button"
+              onClick={() => startNew(view)}
+              className={`${CARD} tw-flex tw-items-start tw-gap-3 tw-m-0 tw-px-4 tw-py-3.5 active:tw-bg-stone-50 focus:tw-border-stone-200 tw-text-left tw-cursor-pointer`}
+            >
+              <span aria-hidden className="tw-flex tw-h-9 tw-w-9 tw-shrink-0 tw-items-center tw-justify-center tw-rounded-full tw-bg-stone-900 tw-text-base tw-text-white">
+                {icon}
+              </span>
+              <span className="tw-min-w-0">
+                <span className="tw-block tw-font-serif tw-text-lg tw-leading-tight tw-text-stone-900">{title}</span>
+                <span className="tw-mt-0.5 tw-block tw-text-sm tw-leading-snug tw-text-stone-500">{text}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {error && <ErrorBanner message={error} onRetry={() => load()} />}
 
@@ -155,11 +204,43 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
       ) : trips.length === 0 && !error ? (
         <div className="tw-rounded-2xl tw-border tw-border-dashed tw-border-stone-300 tw-px-5 tw-py-6 tw-text-center">
           <p className="tw-m-0 tw-font-serif tw-text-lg tw-text-stone-900">No trips yet</p>
-          <p className="tw-m-0 tw-mt-1.5 tw-text-sm tw-leading-relaxed tw-text-stone-500">Add your first trip — pick a country, the cities and dates.</p>
+          <p className="tw-m-0 tw-mt-1.5 tw-text-sm tw-leading-relaxed tw-text-stone-500">
+            Add your first trip — let the AI plan it from the weather, or plan every outfit yourself.
+          </p>
         </div>
       ) : (
         <ul className="tw-m-0 tw-list-none tw-space-y-3 tw-p-0">
           {trips.map((t) => {
+            if (isManual(t)) {
+              const n = outfitCount(t)
+              return (
+                <li key={t.id} className={`${CARD} tw-flex tw-items-stretch tw-overflow-hidden`}>
+                  <button
+                    type="button"
+                    onClick={() => openTrip(t)}
+                    className="tw-flex tw-min-w-0 tw-flex-1 tw-items-start tw-gap-3 tw-m-0 tw-px-4 tw-py-3.5 tw-border-0 tw-bg-white active:tw-bg-stone-50 focus:tw-border-0 tw-text-left tw-cursor-pointer"
+                  >
+                    <span aria-hidden className="tw-text-2xl tw-leading-none tw-pt-0.5">🧳</span>
+                    <span className="tw-min-w-0 tw-flex-1">
+                      <span className="tw-block tw-truncate tw-font-serif tw-text-lg tw-leading-tight tw-text-stone-900">{t.name}</span>
+                      <span className="tw-block tw-text-sm tw-text-stone-600">{manualSummary(t)}</span>
+                      <span className={`tw-mt-1 tw-block tw-text-xs ${t.locked ? 'tw-text-emerald-700' : 'tw-text-stone-400'}`}>
+                        {t.locked ? `🔒 Locked · ${n} outfit${n === 1 ? '' : 's'}` : n ? `${n} outfit${n === 1 ? '' : 's'} so far` : 'No outfits yet'}
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => remove(t)}
+                    disabled={deleting === t.id}
+                    aria-label={`Delete ${t.name}`}
+                    className={`${BTN_GHOST} tw-rounded-none tw-px-3 tw-text-sm tw-text-stone-400`}
+                  >
+                    {deleting === t.id ? <Spinner className="tw-w-4 tw-h-4" /> : 'Delete'}
+                  </button>
+                </li>
+              )
+            }
             const days = t.days || []
             const planned = days.length - unplannedDates(t).length
             const temps = tempRange(days)
