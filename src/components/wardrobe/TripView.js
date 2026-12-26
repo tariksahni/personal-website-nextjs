@@ -4,8 +4,13 @@ import { cityLabel, flagEmoji, getTripWeather } from 'Lib/wardrobe/weather'
 import { applyWeather, deleteTrip, needsWeatherRefresh, packingList, saveTrip } from 'Lib/wardrobe/trips'
 import {
   TRIP_JOB_TIMEOUT_MS,
+  addPackIds,
   applyTripResult,
   buildTripJobParams,
+  daysOutsidePicks,
+  defaultPackIds,
+  hasPicks,
+  packSummary,
   fmtDay,
   fmtMonths,
   fmtRange,
@@ -18,8 +23,9 @@ import {
 import OutfitCard from './OutfitCard'
 import TryOnSheet from './TryOnSheet'
 import TripDayEditor from './TripDayEditor'
+import PackPicker from './PackPicker'
 import { usePreviewPhoto, PhotoSwitch } from './PreviewPhoto'
-import { WeatherLine, Toggle } from './TripBits'
+import { WeatherLine, Toggle, Sheet } from './TripBits'
 import { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, BTN_DANGER, CARD, Spinner, ErrorBanner, Notice, SectionTitle, StylistWorking, CATEGORY_LABEL } from './ui'
 
 const GROUP_LABEL = { ...CATEGORY_LABEL, accessory: 'Extras', other: 'Other' }
@@ -49,12 +55,20 @@ function WhenVisible({ children }) {
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+const PACK_COUNT_LABEL = [
+  ['top', 'top', 'tops'],
+  ['bottom', 'bottom', 'bottoms'],
+  ['outerwear', 'jacket', 'jackets'],
+  ['shoes', 'shoes', 'shoes'],
+  ['accessory', 'extra', 'extras'],
+]
 
 /**
  * One saved trip: header, guidance, weather refresh, day-by-day outfits (with pictures), packing list.
  * autoPlan: run the AI plan right away (coming from the wizard's "Plan my outfits"; the trip is already saved).
+ * offerReplan: the picks were just changed in the wizard — offer "Re-plan with these clothes".
  */
-export default function TripView({ initialTrip, autoPlan, items, itemsById, urls, itemsLoading, closetReady, onBack, onEdit, onDeleted, onGoToMe }) {
+export default function TripView({ initialTrip, autoPlan, offerReplan, items, itemsById, urls, itemsLoading, closetReady, onBack, onEdit, onDeleted, onGoToMe }) {
   const [trip, setTrip] = useState(initialTrip)
   const tripRef = useRef(initialTrip)
   const saveQueue = useRef(Promise.resolve())
@@ -66,6 +80,8 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
   const [editDate, setEditDate] = useState(null)
   const [tryOn, setTryOn] = useState(null)
   const [deleting, setDeleting] = useState(false)
+  const [packDraft, setPackDraft] = useState(null) // picker sheet open: the ids being picked
+  const [packOffer, setPackOffer] = useState(!!offerReplan) // picks changed → offer a re-plan
   const { ownerPhotos, previewPhoto, choosePhotoPref, looksVersion, bumpLooks } = usePreviewPhoto()
   const jobSlot = `trip.${initialTrip.id}`
 
@@ -170,7 +186,15 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
   const saveDay = async (day) => {
     const cur = tripRef.current
     const pending = (cur.pendingReplan || []).filter((d) => d !== day.date)
-    await persist({ ...cur, days: cur.days.map((d) => (d.date === day.date ? day : d)), pendingReplan: pending.length ? pending : null })
+    // A piece chosen from the whole closet joins what I'm packing.
+    const dayIds = [day.outfit, day.eveningOutfit].flatMap((o) => (o && o.itemIds) || [])
+    const packIds = addPackIds(cur.packIds, dayIds)
+    await persist({
+      ...cur,
+      ...(packIds ? { packIds } : {}),
+      days: cur.days.map((d) => (d.date === day.date ? day : d)),
+      pendingReplan: pending.length ? pending : null,
+    })
     setEditDate(null)
   }
 
@@ -185,8 +209,22 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
   const dismissReplan = () => persist({ ...tripRef.current, pendingReplan: null }).catch(() => {})
 
   const replanAll = () => {
-    if (!window.confirm('Re-plan the whole trip? Days you edited yourself are kept; every other outfit is replaced.')) return
+    const msg = hasPicks(tripRef.current)
+      ? 'Re-plan the whole trip with the clothes you picked? Days you edited yourself are kept if all their clothes are still picked; every other outfit is replaced.'
+      : 'Re-plan the whole trip? Days you edited yourself are kept; every other outfit is replaced.'
+    if (!window.confirm(msg)) return
+    setPackOffer(false)
     runPlan({})
+  }
+
+  const openPacking = () => setPackDraft(defaultPackIds(tripRef.current, items))
+
+  /** Saves the picks; outfits are not changed (a re-plan is offered when days are planned). */
+  const savePacking = () => {
+    const cur = tripRef.current
+    persist({ ...cur, packIds: packDraft }).catch(() => {})
+    setPackDraft(null)
+    if (cur.days.some((d) => d.outfit && d.outfit.itemIds && d.outfit.itemIds.length)) setPackOffer(true)
   }
 
   const remove = async () => {
@@ -209,6 +247,11 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
   const planned = days.length - unplanned.length
   const repeatInfo = useMemo(() => topRepeatInfo(trip, items), [trip, items])
   const packing = useMemo(() => packingList(trip, items), [trip, items])
+  const picks = useMemo(() => (hasPicks(trip) ? defaultPackIds(trip, items) : []), [trip, items])
+  const pickSummary = packSummary(picks, items, { days: days.length, noJacket: !!trip.noJacket })
+  const draftSummary = packDraft ? packSummary(packDraft, items, { days: days.length, noJacket: !!trip.noJacket }) : null
+  const outside = daysOutsidePicks(trip)
+  const pickThumbs = items.filter((it) => picks.includes(it.id) && !(trip.noJacket && it.category === 'outerwear'))
   const replanDates = (trip.pendingReplan || []).filter((date) => days.some((d) => d.date === date && (d.outfit || d.eveningOutfit)))
   const busy = !!job
 
@@ -358,6 +401,63 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
         </p>
       </div>
 
+      <section className={`${CARD} tw-p-4 tw-space-y-3`} aria-label="What I'm packing">
+        <div className="tw-flex tw-items-start tw-justify-between tw-gap-3">
+          <div className="tw-min-w-0">
+            <h3 className="tw-m-0 tw-font-serif tw-text-lg tw-font-normal">
+              What I&apos;m packing{hasPicks(trip) ? ` (${pickSummary.total})` : ''}
+            </h3>
+            {hasPicks(trip) ? (
+              <p className="tw-m-0 tw-mt-0.5 tw-text-sm tw-text-stone-600">
+                {PACK_COUNT_LABEL.filter(([c]) => pickSummary.counts[c] > 0)
+                  .map(([c, one, many]) => `${pickSummary.counts[c]} ${pickSummary.counts[c] === 1 ? one : many}`)
+                  .join(' · ')}
+              </p>
+            ) : (
+              <p className="tw-m-0 tw-mt-0.5 tw-text-sm tw-text-stone-500">Not picked yet — your stylist plans from your whole closet.</p>
+            )}
+          </div>
+          <button type="button" onClick={openPacking} disabled={busy || !items.length} className={`${hasPicks(trip) ? BTN_SECONDARY : BTN_PRIMARY} tw-min-h-[40px] tw-shrink-0 tw-px-3 tw-text-sm`}>
+            {hasPicks(trip) ? 'Change' : 'Pick clothes'}
+          </button>
+        </div>
+        {hasPicks(trip) && pickSummary.hint && (
+          <p className="tw-m-0 tw-text-xs tw-text-stone-500">
+            {pickSummary.hint}
+            {pickSummary.repeatHint ? ` — ${pickSummary.repeatHint}` : ''}
+          </p>
+        )}
+        {pickThumbs.length > 0 && (
+          <div className="tw-flex tw-gap-1.5 tw-overflow-x-auto tw-pb-1">
+            {pickThumbs.map((it) => (
+              <span key={it.id} className="tw-relative tw-block tw-h-12 tw-w-12 tw-shrink-0 tw-overflow-hidden tw-rounded-lg tw-bg-stone-100">
+                {urls[it.image_path] && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={urls[it.image_path]} alt="" loading="lazy" className="tw-absolute tw-inset-0 tw-w-full tw-h-full tw-object-cover" />
+                )}
+              </span>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {packOffer && !busy && closetReady && planned > 0 && hasPicks(trip) && (
+        <div className="tw-rounded-xl tw-border tw-border-solid tw-border-sky-200 tw-bg-sky-50 tw-px-4 tw-py-3 tw-space-y-3">
+          <p className="tw-m-0 tw-text-sm tw-leading-snug tw-text-sky-900">
+            Picks saved. Your outfits weren&apos;t changed
+            {outside.length ? ` — ${plural(outside.length, 'day')} still use${outside.length === 1 ? 's' : ''} clothes you didn't pick` : ''}.
+          </p>
+          <div className="tw-flex tw-gap-2">
+            <button type="button" onClick={replanAll} className={`${BTN_PRIMARY} tw-flex-1 tw-min-h-[40px] tw-text-sm`}>
+              Re-plan with these clothes
+            </button>
+            <button type="button" onClick={() => setPackOffer(false)} className={`${BTN_SECONDARY} tw-min-h-[40px] tw-text-sm`}>
+              Not now
+            </button>
+          </div>
+        </div>
+      )}
+
       <section className="tw-space-y-4">
         <SectionTitle>Day by day</SectionTitle>
         {days.map((d, i) => (
@@ -452,6 +552,25 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
         )}
       </section>
 
+      {packing.unused.length > 0 && (
+        <section aria-label="Picked but not used in any day">
+          <p className="tw-m-0 tw-mb-1 tw-text-xs tw-font-semibold tw-uppercase tw-tracking-wider tw-text-stone-400">Picked but not used in any day</p>
+          <ul className="tw-m-0 tw-flex tw-list-none tw-flex-wrap tw-gap-2 tw-p-0">
+            {packing.unused.map((u) => (
+              <li key={u.id} className="tw-flex tw-items-center tw-gap-2 tw-rounded-full tw-border tw-border-solid tw-border-stone-200 tw-bg-white tw-py-1 tw-pl-1 tw-pr-3">
+                <span className="tw-relative tw-block tw-h-7 tw-w-7 tw-shrink-0 tw-overflow-hidden tw-rounded-full tw-bg-stone-100">
+                  {urls[u.item.image_path] && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={urls[u.item.image_path]} alt="" loading="lazy" className="tw-absolute tw-inset-0 tw-w-full tw-h-full tw-object-cover" />
+                  )}
+                </span>
+                <span className="tw-text-xs tw-capitalize tw-text-stone-600">{u.item.subcategory || CATEGORY_LABEL[u.item.category] || 'Item'}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <button type="button" onClick={remove} disabled={deleting || busy} className={`${BTN_DANGER} tw-w-full`}>
         {deleting ? <Spinner className="tw-w-4 tw-h-4" /> : null}
         Delete trip
@@ -468,6 +587,25 @@ export default function TripView({ initialTrip, autoPlan, items, itemsById, urls
           onClose={() => setEditDate(null)}
           onSave={saveDay}
         />
+      )}
+      {packDraft && (
+        <Sheet label="What I'm packing" onClose={() => setPackDraft(null)}>
+          <div className="tw-space-y-4">
+            <div>
+              <h3 className="tw-m-0 tw-font-serif tw-text-xl tw-font-normal">What I&apos;m packing</h3>
+              <p className="tw-m-0 tw-mt-1 tw-text-sm tw-text-stone-500">Your stylist plans each day using only these. Saving doesn&apos;t change your outfits.</p>
+            </div>
+            <PackPicker items={items} urls={urls} selected={packDraft} onChange={setPackDraft} days={days.length} noJacket={!!trip.noJacket} />
+            <div className="tw-sticky tw-bottom-0 tw-flex tw-gap-3 tw-bg-stone-50 tw-py-3">
+              <button type="button" onClick={() => setPackDraft(null)} className={BTN_SECONDARY}>
+                Cancel
+              </button>
+              <button type="button" onClick={savePacking} disabled={!!draftSummary.problem} className={`${BTN_PRIMARY} tw-flex-1`}>
+                {draftSummary.problem || `Save ${plural(draftSummary.total, 'piece')}`}
+              </button>
+            </div>
+          </div>
+        </Sheet>
       )}
       {tryOn && (
         <TryOnSheet

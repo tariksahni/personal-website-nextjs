@@ -1,18 +1,22 @@
 import { useEffect, useMemo, useState } from 'react'
 import { addDays, cityLabel, daysBetween, flagEmoji, getTripWeather, searchCities, searchCountries } from 'Lib/wardrobe/weather'
 import { ACTIVITIES, MAX_LEGS, MAX_TRIP_DAYS, applyWeather, buildDays, newTrip, saveTrip, sortLegs, validateLegs } from 'Lib/wardrobe/trips'
-import { fmtDay, fmtRange, unplannedDates } from 'Lib/wardrobe/tripPlan'
+import { defaultPackIds, fmtDay, fmtRange, packSummary, plannedDates, unplannedDates } from 'Lib/wardrobe/tripPlan'
 import { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, CARD, INPUT, LABEL, Spinner, ErrorBanner, Notice } from './ui'
 import { INPUT_STYLE, WeatherLine, Chip, Toggle } from './TripBits'
+import PackPicker from './PackPicker'
 
-const STEPS = ['country', 'name', 'cities', 'weather', 'days']
+const STEPS = ['country', 'name', 'cities', 'weather', 'days', 'pack']
 const STEP_TITLE = {
   country: 'Where are you going?',
   name: 'Name your trip',
   cities: 'Cities and dates',
   weather: 'Expected weather',
   days: 'Plan each day',
+  pack: "Pick what you're packing",
 }
+
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x))
 
 let legSeq = 0
 const legKey = () => {
@@ -23,11 +27,12 @@ const legKey = () => {
 const legsSignature = (legs) => sortLegs(legs).map((l) => `${l.lat},${l.lon},${l.from},${l.to}`).join('|')
 
 /**
- * New / edit trip, step by step: country → name → cities + dates → weather preview → day setup → save.
- * initialTrip: edit an existing trip (days with the same date + city keep their outfits).
- * onDone(savedTrip, { plan }) — plan: true when the owner tapped "Plan my outfits" (the trip is saved first).
+ * New / edit trip, step by step: country → name → cities + dates → weather preview → day setup → pick the clothes
+ * to pack → save. initialTrip: edit an existing trip (days with the same date + city keep their outfits).
+ * onDone(savedTrip, { plan, packChanged }) — plan: true when the owner tapped "Plan my outfits" (the trip is saved
+ * first); packChanged: an edited trip with planned days got different picks (TripView offers a re-plan).
  */
-export default function TripWizard({ initialTrip, closetReady, onCancel, onDone }) {
+export default function TripWizard({ initialTrip, items = [], urls = {}, closetReady, onCancel, onDone }) {
   const editing = !!initialTrip
   const [step, setStep] = useState(editing ? 'cities' : 'country')
   const [country, setCountry] = useState(editing ? { code: initialTrip.countryCode, name: initialTrip.country } : null)
@@ -42,6 +47,7 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
   const [cityError, setCityError] = useState(null)
   const [days, setDays] = useState(editing ? initialTrip.days : null)
   const [noJacket, setNoJacket] = useState(editing ? !!initialTrip.noJacket : false)
+  const [packIds, setPackIds] = useState(null) // set when the pack step is first opened
   const [weather, setWeather] = useState({ loading: false, failed: [], signature: null, fetchedAt: null, changedDates: [] })
   const [saving, setSaving] = useState(null) // 'plan' | 'save'
   const [error, setError] = useState(null)
@@ -151,7 +157,16 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
     name: !!name.trim(),
     cities: legs.length > 0 && !legsError,
     weather: !weather.loading && !!days,
+    days: !!days,
   }[step]
+  // First visit to the pack step: start from the trip's picks once the closet has loaded (an empty closet list
+  // would otherwise drop every pick).
+  useEffect(() => {
+    if (step === 'pack' && packIds === null && closetReady) setPackIds(editing ? defaultPackIds(initialTrip, items) : [])
+  }, [step, packIds, closetReady, editing, initialTrip, items])
+
+  const pack = packSummary(packIds || [], items, { days: days ? days.length : 0, noJacket })
+  const packBlocked = closetReady && !!pack.problem
 
   const patchDay = (date, patch) => setDays((ds) => ds.map((d) => (d.date === date ? { ...d, ...patch } : d)))
 
@@ -162,6 +177,8 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
     setError(null)
     try {
       const base = newTrip({ name, country: country.name, countryCode: country.code, legs: sorted })
+      // Picks are saved only when the closet can be planned from (else an edited trip keeps its old picks).
+      const picks = closetReady && packIds && packIds.length ? packIds : editing ? initialTrip.packIds : undefined
       let trip
       if (editing) {
         const countryChanged = (initialTrip.countryCode || '') !== base.countryCode
@@ -173,15 +190,18 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
           legs: base.legs,
           days,
           noJacket,
+          packIds: picks,
           guidance: countryChanged ? null : initialTrip.guidance,
           weatherFetchedAt: weather.fetchedAt || initialTrip.weatherFetchedAt || null,
           pendingReplan: weather.changedDates.length ? weather.changedDates : null,
         }
       } else {
-        trip = { ...base, days, noJacket, weatherFetchedAt: weather.fetchedAt }
+        trip = { ...base, days, noJacket, packIds: picks, weatherFetchedAt: weather.fetchedAt }
       }
+      if (!trip.packIds) delete trip.packIds
+      const packChanged = editing && plannedDates(trip).length > 0 && !!picks && !sameSet(picks, defaultPackIds(initialTrip, items))
       const saved = await saveTrip(trip)
-      onDone(saved, { plan })
+      onDone(saved, { plan, packChanged })
     } catch (e) {
       setError(e.message)
       setSaving(null)
@@ -435,17 +455,28 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
         </div>
       )}
 
+      {step === 'pack' && days && (
+        <div className="tw-space-y-3">
+          <p className="tw-m-0 tw-text-sm tw-leading-relaxed tw-text-stone-500">
+            Tap the clothes you&apos;re taking. Your stylist plans each day using only these.
+            {editing ? ' Planned days keep their outfits — re-plan from the trip to use new picks.' : ''}
+          </p>
+          {closetReady && <PackPicker items={items} urls={urls} selected={packIds || []} onChange={setPackIds} days={days.length} noJacket={noJacket} />}
+        </div>
+      )}
+
       {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
 
-      {step !== 'days' ? (
+      {step !== 'pack' ? (
         <button type="button" onClick={() => go(STEPS[idx + 1])} disabled={!canNext} className={`${BTN_PRIMARY} tw-w-full`}>
           Next
         </button>
       ) : (
         <div className="tw-space-y-2">
+          {packBlocked && <p className="tw-m-0 tw-text-center tw-text-sm tw-text-rose-700">{pack.problem}</p>}
           {!closetReady && <Notice>Outfit planning needs at least one tagged top and one tagged bottom in your closet. You can save the trip now and plan later.</Notice>}
           {closetReady && toPlan.length > 0 && (
-            <button type="button" onClick={() => save(true)} disabled={!!saving} className={`${BTN_PRIMARY} tw-w-full`}>
+            <button type="button" onClick={() => save(true)} disabled={!!saving || packBlocked} className={`${BTN_PRIMARY} tw-w-full`}>
               {saving === 'plan' ? <Spinner light className="tw-w-4 tw-h-4" /> : <span aria-hidden>✦</span>}
               {saving === 'plan' ? 'Saving…' : editing ? `Save & plan ${toPlan.length} new day${toPlan.length === 1 ? '' : 's'}` : 'Plan my outfits'}
             </button>
@@ -453,7 +484,7 @@ export default function TripWizard({ initialTrip, closetReady, onCancel, onDone 
           <button
             type="button"
             onClick={() => save(false)}
-            disabled={!!saving}
+            disabled={!!saving || packBlocked}
             className={`${closetReady && toPlan.length > 0 ? BTN_SECONDARY : BTN_PRIMARY} tw-w-full`}
           >
             {saving === 'save' ? <Spinner className="tw-w-4 tw-h-4" /> : null}

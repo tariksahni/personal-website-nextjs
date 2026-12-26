@@ -12,6 +12,10 @@
 //                                              with onlyDates — the rest of the current plan). They count towards
 //                                              top usage; unknown/deleted item ids in them are ignored.
 //   includeGuidance?: boolean                  default: true without onlyDates, false with onlyDates
+//   noJacket?: boolean                         no outerwear at all (hidden from the model, dropped from keep/fixed)
+//   packIds?: [itemId, ...]                    (<= 200) the clothes the owner is packing: the model sees ONLY these;
+//                                              keep / fixed ids outside them are dropped; needs >= 1 top and bottom
+//                                              (422). Combined with noJacket, outerwear stays hidden even if picked.
 // }
 //
 // Result (wardrobe-ai-status → result):
@@ -45,6 +49,7 @@ const MAX_CITY = 80
 const MAX_ACTIVITY = 60
 const MAX_KEEP = 6
 const MAX_FIXED_ITEMS = 8
+const MAX_PACK = 200
 const COLD_MAX_C = 15
 const RAINY_PCT = 50
 const FAILED_MSG = "The AI couldn't plan this day. Pick it yourself or ask the AI to redo it."
@@ -170,7 +175,8 @@ function parseParams(p) {
   const includeGuidance = typeof p.includeGuidance === 'boolean' ? p.includeGuidance : !onlyDates
   if (!targets.length && !includeGuidance) throw bad('Nothing to plan: every day is fixed.')
   const noJacket = p.noJacket === true
-  return { country, days, onlyDates, fixed, keep, targets, includeGuidance, noJacket }
+  const packIds = p.packIds === undefined || p.packIds === null ? null : idList(p.packIds, MAX_PACK, 'packIds')
+  return { country, days, onlyDates, fixed, keep, targets, includeGuidance, noJacket, packIds }
 }
 
 // ---------------------------------------------------------------- weather helpers
@@ -376,13 +382,14 @@ function tripSchema(shortIds, dates, withGuidance) {
 }
 
 function topsRule(ctx) {
-  const { tops, daysCounted, repeatsAllowed, strictEvening } = ctx
+  const { tops, daysCounted, repeatsAllowed, strictEvening, packed } = ctx
   const lines = []
+  const where = packed ? "I'm packing" : 'the closet has'
   if (repeatsAllowed > 0) {
     lines.push(
       tops <= 1
-        ? 'Tops: the closet has only one top, so it is worn every day.'
-        : `Tops: the closet has only ${tops} tops for ${daysCounted} days, so exactly ${repeatsAllowed} repeat(s) are needed. Use every top once before repeating any; when you must repeat, re-use the top worn LONGEST AGO, never on consecutive days.`
+        ? `Tops: ${where} only one top, so it is worn every day.`
+        : `Tops: ${where} only ${tops} tops for ${daysCounted} days, so exactly ${repeatsAllowed} repeat(s) are needed. Use every top once before repeating any; when you must repeat, re-use the top worn LONGEST AGO, never on consecutive days.`
     )
   } else lines.push(`Tops: use a DIFFERENT top every day (${daysCounted} days, ${tops} tops). Never wear a top already used on a fixed day.`)
   lines.push(
@@ -423,18 +430,24 @@ async function prepare(session, rawParams) {
     rest.get('wardrobe_items?select=id,image_path,category,subcategory,colors,pattern,formality,seasons,description&category=not.is.null'),
     rest.get('wardrobe_profile?select=profile_text,notes&limit=1'),
   ])
-  // noJacket: the owner switched jackets off for this trip — outerwear is hidden from the model and dropped from
-  // keep / fixed, so no plan can contain it.
-  const items = params.noJacket ? allItems.filter((i) => i.category !== 'outerwear') : allItems
-  if (params.noJacket) {
-    const outer = new Set(allItems.filter((i) => i.category === 'outerwear').map((i) => String(i.id).toLowerCase()))
-    for (const date of Object.keys(params.keep)) {
-      params.keep[date] = params.keep[date].filter((id) => !outer.has(id))
-      if (!params.keep[date].length) delete params.keep[date]
-    }
-  }
-  if (!items.some((i) => i.category === 'top') || !items.some((i) => i.category === 'bottom')) {
+  // noJacket: the owner switched jackets off for this trip — outerwear is hidden from the model.
+  // packIds: the owner picked what they're packing — everything else is hidden from the model.
+  // Hidden items are dropped from keep (and from fixed, below: unknown ids), so no plan can contain them.
+  const lower = (i) => String(i.id).toLowerCase()
+  const closet = params.noJacket ? allItems.filter((i) => i.category !== 'outerwear') : allItems
+  if (!closet.some((i) => i.category === 'top') || !closet.some((i) => i.category === 'bottom')) {
     throw new HttpError(422, 'Add at least one top and one bottom to your closet first.')
+  }
+  const pack = params.packIds ? new Set(params.packIds) : null
+  const items = pack ? closet.filter((i) => pack.has(lower(i))) : closet
+  if (pack && (!items.some((i) => i.category === 'top') || !items.some((i) => i.category === 'bottom'))) {
+    throw new HttpError(422, 'Pick at least one top and one bottom to pack.')
+  }
+  const shown = new Set(items.map(lower))
+  const hidden = new Set(allItems.map(lower).filter((id) => !shown.has(id)))
+  for (const date of Object.keys(params.keep)) {
+    params.keep[date] = params.keep[date].filter((id) => !hidden.has(id))
+    if (!params.keep[date].length) delete params.keep[date]
   }
   const byId = new Map(items.map((i) => [String(i.id).toLowerCase(), i]))
   const real = (id) => (byId.get(id) ? byId.get(id).id : null)
@@ -473,8 +486,10 @@ async function prepare(session, rawParams) {
   const eveningCount = counted.filter((d) => (fixed[d.date] ? fixed[d.date].eveningItemIds && fixed[d.date].eveningItemIds.length : d.evening)).length
   const dayInfo = {}
   for (const d of params.days) dayInfo[d.date] = { evening: targets.has(d.date) && d.evening, cold: isColdOrRainy(d.weather) }
+  const packed = !!pack
   const ctx = {
     phase: 'plan',
+    packed,
     items: triples,
     short,
     tops,
@@ -497,19 +512,24 @@ async function prepare(session, rawParams) {
   const intro = [
     `Trip to ${params.country} (${cities.join(', ')}), ${first} to ${last}.`,
     params.targets.length ? `Plan ${params.targets.length} day(s): ${params.targets.join(', ')}.` : 'No days to plan this time (all fixed) — only the guidance.',
+    packed ? 'Use ONLY the clothes I picked for this trip (the closet list below); plan each day from them.' : '',
     topsRule(ctx),
     params.noJacket
       ? 'No jackets on this trip (my choice): never include an "outerwear" item. On cool or rainy days choose warmer tops, long sleeves and closed shoes instead.'
       : ctx.hasOuterwear
         ? 'Days marked JACKET need one outerwear piece.'
-        : 'The closet has no outerwear: suggest warmer layers instead and say so in "note".',
+        : packed
+          ? 'I am not packing any outerwear: suggest warmer layers instead and say so in "note".'
+          : 'The closet has no outerwear: suggest warmer layers instead and say so in "note".',
     `Days (date · city · activity · weather):\n${dayLines(params, ctx).join('\n')}`,
     params.includeGuidance
       ? `Guidance: "summary" — 2-3 sentences on what to wear in ${params.country} for these dates and plans (climate, culture, dress codes for the activities). "pack" — up to 8 short tips on what to bring from this closet (types/colours, not ids). "avoid" — up to 5 short things not to wear or bring. Mention clear gaps in the closet, without shopping links.`
       : '',
     profile.profile_text ? `About me: ${profile.profile_text}` : '',
     profile.notes ? `My notes: ${profile.notes}` : '',
-    `Closet (${items.length} items; each label is followed by its photo):`,
+    packed
+      ? `Closet — only the clothes I'm packing (${items.length} items; each label is followed by its photo):`
+      : `Closet (${items.length} items; each label is followed by its photo):`,
   ]
     .filter(Boolean)
     .join('\n\n')

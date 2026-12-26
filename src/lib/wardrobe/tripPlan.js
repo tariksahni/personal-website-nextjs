@@ -4,6 +4,7 @@
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_FIXED_ITEMS = 8
 const MAX_KEEP = 6
+export const MAX_PACK = 200
 export const TRIP_JOB_TIMEOUT_MS = 12 * 60 * 1000
 export const SLOT_ORDER = ['top', 'bottom', 'outerwear', 'shoes', 'accessory']
 export const SLOT_LABEL = { top: 'Top', bottom: 'Bottom', outerwear: 'Jacket', shoes: 'Shoes', accessory: 'Extras' }
@@ -15,6 +16,9 @@ const ids = (list) =>
     .map((id) => String(id || '').trim().toLowerCase())
     .filter((id) => UUID_RE.test(id))
     .filter((id, i, a) => a.indexOf(id) === i)
+
+const lc = (id) => String(id || '').toLowerCase()
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 function hasOutfit(o) {
   return !!(o && Array.isArray(o.itemIds) && o.itemIds.length)
@@ -43,7 +47,8 @@ export function fixedOf(day) {
 
 /**
  * Params for runJob('trip', ...).
- * - No onlyDates (full plan): every day is planned except days edited by hand (sent as `fixed`).
+ * - No onlyDates (full plan): every day is planned except days edited by hand (sent as `fixed`). With picks
+ *   (trip.packIds), an edited day stays fixed only when all its pieces are still picked; otherwise it's re-planned.
  * - onlyDates: only those days are planned; every OTHER day that has an outfit is `fixed` (so its top counts).
  * keep: { [date]: [itemId] } pieces that must stay in that day's outfit.
  * includeGuidance: defaults to true for a full plan, false with onlyDates (server default).
@@ -51,11 +56,14 @@ export function fixedOf(day) {
 export function buildTripJobParams(trip, { onlyDates, keep, includeGuidance } = {}) {
   const days = (trip.days || []).slice().sort((a, b) => (a.date < b.date ? -1 : 1))
   const only = onlyDates && onlyDates.length ? Array.from(new Set(onlyDates)).sort() : null
+  const pack = hasPicks(trip) ? ids(trip.packIds).slice(0, MAX_PACK) : []
+  const picked = new Set(pack)
+  const allPicked = (f) => !pack.length || f.itemIds.concat(f.eveningItemIds || []).every((id) => picked.has(id))
   const fixed = {}
   days.forEach((d) => {
     if (only ? only.includes(d.date) : !d.edited) return
     const f = fixedOf(d)
-    if (f) fixed[d.date] = f
+    if (f && (only || allPicked(f))) fixed[d.date] = f
   })
   const params = { country: String(trip.country || '').slice(0, 80), days: days.map(jobDay) }
   if (only) params.onlyDates = only
@@ -71,7 +79,82 @@ export function buildTripJobParams(trip, { onlyDates, keep, includeGuidance } = 
   }
   if (typeof includeGuidance === 'boolean') params.includeGuidance = includeGuidance
   if (trip.noJacket) params.noJacket = true
+  if (pack.length) params.packIds = pack
   return params
+}
+
+// ---------------------------------------------------------------- what I'm packing (trip.packIds)
+
+/** True when the owner picked the clothes for this trip (non-empty trip.packIds). */
+export function hasPicks(trip) {
+  return !!(trip && Array.isArray(trip.packIds) && trip.packIds.length)
+}
+
+/**
+ * Ids to preselect in the pack picker (as the closet spells them; deleted / untagged items left out):
+ * trip.packIds, or — for trips planned before picking existed — the items used in its outfits.
+ */
+export function defaultPackIds(trip, items) {
+  const inCloset = new Map((items || []).filter((it) => it && it.id && it.category).map((it) => [lc(it.id), it.id]))
+  const src = hasPicks(trip)
+    ? trip.packIds
+    : ((trip && trip.days) || []).flatMap((d) => [d.outfit, d.eveningOutfit]).flatMap((o) => (o && o.itemIds) || [])
+  const out = []
+  src.forEach((raw) => {
+    const id = inCloset.get(lc(raw))
+    if (id && !out.includes(id)) out.push(id)
+  })
+  return out
+}
+
+/**
+ * Picks summary: { counts: { top, bottom, outerwear, shoes, accessory }, total, problem, repeats, hint, repeatHint }.
+ * Outerwear isn't counted when noJacket. problem: why the picks can't be used (needs >= 1 top and 1 bottom) or null.
+ * hint: "5 tops for 7 days"; repeatHint: "2 tops will be worn twice (never on back-to-back days)" when tops < days.
+ */
+export function packSummary(packIds, items, { days = 0, noJacket = false } = {}) {
+  const set = new Set((packIds || []).map(lc))
+  const counts = { top: 0, bottom: 0, outerwear: 0, shoes: 0, accessory: 0 }
+  ;(items || []).forEach((it) => {
+    if (!it || !set.has(lc(it.id)) || counts[it.category] === undefined) return
+    if (noJacket && it.category === 'outerwear') return
+    counts[it.category] += 1
+  })
+  const total = Object.values(counts).reduce((a, b) => a + b, 0)
+  const problem =
+    !counts.top && !counts.bottom ? 'Pick at least one top and one bottom.' : !counts.top ? 'Pick at least one top.' : !counts.bottom ? 'Pick at least one bottom.' : null
+  const repeats = days && counts.top ? Math.max(0, days - counts.top) : 0
+  const hint = days ? `${plural(counts.top, 'top')} for ${plural(days, 'day')}` : ''
+  let repeatHint = ''
+  if (repeats) {
+    if (counts.top === 1) repeatHint = 'Your one top will be worn every day.'
+    else if (repeats <= counts.top) repeatHint = `${repeats} top${repeats === 1 ? '' : 's'} will be worn twice (never on back-to-back days).`
+    else repeatHint = `Each top will be worn about ${Math.ceil(days / counts.top)} times — pick more tops if you can.`
+  }
+  return { counts, total, problem, repeats, hint, repeatHint }
+}
+
+/** packIds plus `extra` ids (no duplicates). Trips without picks (whole closet) are returned unchanged. */
+export function addPackIds(packIds, extra) {
+  if (!Array.isArray(packIds) || !packIds.length) return packIds
+  const have = new Set(packIds.map(lc))
+  const add = []
+  ;(extra || []).forEach((id) => {
+    if (id && !have.has(lc(id))) {
+      have.add(lc(id))
+      add.push(id)
+    }
+  })
+  return add.length ? packIds.concat(add) : packIds
+}
+
+/** Dates whose day or evening outfit uses a piece that isn't picked (none when the trip has no picks). */
+export function daysOutsidePicks(trip) {
+  if (!hasPicks(trip)) return []
+  const set = new Set(trip.packIds.map(lc))
+  return (trip.days || [])
+    .filter((d) => [d.outfit, d.eveningOutfit].some((o) => ((o && o.itemIds) || []).some((id) => !set.has(lc(id)))))
+    .map((d) => d.date)
 }
 
 /** Trip with every jacket (outerwear) removed from its day and evening outfits — for "Include jackets" off. */
@@ -185,8 +268,8 @@ export function topUsage(trip, itemsById, { excludeDate } = {}) {
 }
 
 /**
- * Daytime top repeats across the plan: { repeats, tops (in closet), plannedDays, notEnough }.
- * repeats = Σ over tops (days worn − 1). notEnough = planned days > tops in the closet.
+ * Daytime top repeats across the plan: { repeats, tops (picked, or in the closet), plannedDays, notEnough }.
+ * repeats = Σ over tops (days worn − 1). notEnough = planned days > tops (picked tops when the trip has picks).
  */
 export function topRepeatInfo(trip, items) {
   const byId = {}
@@ -204,7 +287,8 @@ export function topRepeatInfo(trip, items) {
     })
   })
   const repeats = Object.values(uses).reduce((n, c) => n + Math.max(0, c - 1), 0)
-  const tops = (items || []).filter((it) => it.category === 'top').length
+  const picked = hasPicks(trip) ? new Set(trip.packIds.map(lc)) : null
+  const tops = (items || []).filter((it) => it.category === 'top' && (!picked || picked.has(lc(it.id)))).length
   return { repeats, tops, plannedDays, notEnough: plannedDays > tops }
 }
 

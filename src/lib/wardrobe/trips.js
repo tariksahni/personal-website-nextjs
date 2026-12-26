@@ -8,6 +8,8 @@
 //     weather: { date, min, max, rainPct, rainMm, code, source: 'forecast'|'typical' } | null (see weather.js)
 //     outfit / eveningOutfit: { itemIds, name, reason } | null
 //   guidance: { summary, pack: [], avoid: [] } | null,
+//   packIds?: [itemId]          the clothes the owner picked for this trip (the AI plans only from these; absent on
+//                               older trips = whole closet), noJacket?: boolean,
 //   packed: { [itemId]: true }, createdAt, updatedAt, weatherFetchedAt }
 //
 // Pure helpers (buildDays, validateLegs, packingList, needsWeatherRefresh, applyWeather, newTrip) don't touch
@@ -224,7 +226,9 @@ export function applyWeather(trip, byDate, now = new Date()) {
  * Unique items across all day + evening outfits, grouped by category.
  * items: the closet rows ([{ id, category, ... }]) to resolve categories; ids not in the closet
  * (deleted items) go to group 'other' with item null.
- * → { groups: [{ category, entries: [{ id, item, days, dates, packed }] }], total, packedCount }
+ * → { groups: [{ category, entries: [{ id, item, days, dates, packed }] }], total, packedCount, unused }
+ *   unused: [{ id, item }] picked (trip.packIds) closet items not worn on any day (outerwear left out when
+ *   trip.noJacket), in CATEGORIES order.
  *   days = number of distinct dates the item is worn (day + evening on one date count once).
  *   Groups follow CATEGORIES order (top, bottom, shoes, outerwear, accessory, other); entries most-used first.
  */
@@ -261,7 +265,17 @@ export function packingList(trip, items = []) {
     }))
   const total = out.reduce((n, g) => n + g.entries.length, 0)
   const packedCount = out.reduce((n, g) => n + g.entries.filter((e) => e.packed).length, 0)
-  return { groups: out, total, packedCount }
+  const unused = []
+  ;(Array.isArray(trip && trip.packIds) ? trip.packIds : []).forEach((raw) => {
+    const id = String(raw).toLowerCase()
+    const item = byId[id]
+    if (!item || uses[id] || unused.some((u) => u.id === id)) return
+    if (trip.noJacket && item.category === 'outerwear') return
+    unused.push({ id, item })
+  })
+  const rank = (u) => (CATEGORIES.includes(u.item.category) ? CATEGORIES.indexOf(u.item.category) : CATEGORIES.length)
+  unused.sort((a, b) => rank(a) - rank(b))
+  return { groups: out, total, packedCount, unused }
 }
 
 // ---------------------------------------------------------------- CRUD (Supabase storage)

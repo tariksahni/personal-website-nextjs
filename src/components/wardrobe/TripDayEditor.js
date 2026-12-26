@@ -7,9 +7,11 @@ import {
   SLOT_OPTIONAL,
   SLOT_ORDER,
   TRIP_JOB_TIMEOUT_MS,
+  addPackIds,
   buildTripJobParams,
   dayFieldsFromResult,
   fmtDay,
+  hasPicks,
   outfitProblem,
   outfitSlots,
   setSlot,
@@ -52,6 +54,7 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
   const [target, setTarget] = useState('day') // 'day' | 'evening'
   const [picker, setPicker] = useState(null) // { slot, queue: [slot...] } — queue = "pick the whole day" steps left
   const [multi, setMulti] = useState([]) // accessory multi-select in the picker
+  const [showAll, setShowAll] = useState(false) // picker: whole closet instead of only what I'm packing
   const [keep, setKeep] = useState([]) // day-outfit ids to keep when asking the AI
   const [ai, setAi] = useState(null) // started-at ms while the AI is redoing the day
   const [aiError, setAiError] = useState(null)
@@ -75,6 +78,8 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
     return m
   }, [trip.days])
   const usage = useMemo(() => topUsage(trip, itemsById, { excludeDate: date }), [trip, itemsById, date])
+  const packSet = useMemo(() => (hasPicks(trip) ? new Set(trip.packIds.map((id) => String(id).toLowerCase())) : null), [trip])
+  const isPacked = (it) => !packSet || packSet.has(String(it.id).toLowerCase())
 
   const key = target === 'evening' ? 'eveningOutfit' : 'outfit'
   const current = draft[key]
@@ -86,6 +91,7 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
 
   const openPicker = (slot, queue = []) => {
     setMulti(slot === 'accessory' ? slots.accessory.map((it) => it.id) : [])
+    setShowAll(false)
     setPicker({ slot, queue })
   }
 
@@ -96,6 +102,7 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
     if (picker && picker.queue.length) {
       const [nextSlot, ...rest] = picker.queue
       setMulti([])
+      setShowAll(false)
       setPicker({ slot: nextSlot, queue: rest })
     } else {
       setPicker(null)
@@ -108,6 +115,7 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
     updateOutfit(key, { ...EMPTY_OUTFIT })
     if (key === 'outfit') setKeep([])
     setMulti([])
+    setShowAll(false)
     setPicker({ slot: present[0], queue: present.slice(1) })
   }
 
@@ -119,7 +127,9 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
     setAiNote(null)
     try {
       const dayDraft = { ...day, activity: draft.activity, evening: draft.evening }
-      const tripForJob = { ...trip, days: trip.days.map((d) => (d.date === date ? dayDraft : d)) }
+      // Kept pieces from outside the picks join them for this job (the server drops unpicked keep ids).
+      const packIds = addPackIds(trip.packIds, keep)
+      const tripForJob = { ...trip, ...(packIds ? { packIds } : {}), days: trip.days.map((d) => (d.date === date ? dayDraft : d)) }
       const params = buildTripJobParams(tripForJob, {
         onlyDates: [date],
         keep: keep.length ? { [date]: keep } : undefined,
@@ -194,9 +204,14 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
   // ------------------------------------------------------------ picker view
   if (picker) {
     const { slot, queue } = picker
-    const options = items.filter((it) => it.category === slot)
     const chosen = slots[slot].map((it) => it.id)
     const max = SLOT_MAX[slot] || 1
+    const all = items.filter((it) => it.category === slot)
+    const selectedNow = slot === 'accessory' ? multi : chosen
+    // Picked items first; the rest of the closet only behind "Show whole closet" (current choices always shown).
+    const packedOpts = all.filter((it) => isPacked(it) || selectedNow.includes(it.id))
+    const otherOpts = all.filter((it) => !packedOpts.includes(it))
+    const options = showAll ? packedOpts.concat(otherOpts) : packedOpts
     return (
       <Sheet label={`Choose ${SLOT_LABEL[slot]}`} onClose={() => setPicker(null)}>
         <div className="tw-space-y-4 tw-pb-2">
@@ -216,12 +231,15 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
           </div>
 
           {options.length === 0 ? (
-            <Notice>No {CATEGORY_LABEL[slot].toLowerCase()} pieces in your closet yet.</Notice>
+            <Notice>
+              {all.length ? `You didn't pick any ${CATEGORY_LABEL[slot].toLowerCase()} pieces for this trip.` : `No ${CATEGORY_LABEL[slot].toLowerCase()} pieces in your closet yet.`}
+            </Notice>
           ) : (
             <div className="tw-grid tw-grid-cols-3 tw-gap-2">
               {options.map((it) => {
                 const on = slot === 'accessory' ? multi.includes(it.id) : chosen.includes(it.id)
                 const used = slot === 'top' ? usage[String(it.id).toLowerCase()] : null
+                const notPacked = !isPacked(it)
                 return (
                   <button
                     key={it.id}
@@ -244,6 +262,9 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
                       {on && (
                         <span className="tw-absolute tw-right-1.5 tw-top-1.5 tw-flex tw-h-6 tw-w-6 tw-items-center tw-justify-center tw-rounded-full tw-bg-stone-900 tw-text-xs tw-text-white">✓</span>
                       )}
+                      {notPacked && (
+                        <span className="tw-absolute tw-left-1.5 tw-top-1.5 tw-rounded-full tw-bg-white/90 tw-px-2 tw-py-0.5 tw-text-[10px] tw-font-semibold tw-text-stone-700">Not packed</span>
+                      )}
                       {used && used.length > 0 && (
                         <span className="tw-absolute tw-left-1.5 tw-bottom-1.5 tw-rounded-full tw-bg-amber-100 tw-px-2 tw-py-0.5 tw-text-[10px] tw-font-semibold tw-text-amber-900">
                           Day {used.map((d) => dayNumber[d]).sort((a, b) => a - b).join(', ')}
@@ -257,6 +278,14 @@ export default function TripDayEditor({ trip, date, items, itemsById, urls, clos
             </div>
           )}
           {slot === 'top' && <p className="tw-m-0 tw-text-xs tw-text-stone-500">“Day N” = already worn on another day of this trip.</p>}
+          {packSet && (otherOpts.length > 0 || showAll) && (
+            <div>
+              <button type="button" onClick={() => setShowAll((v) => !v)} className={`${BTN_GHOST} tw-w-full tw-text-sm`}>
+                {showAll ? "Only what I'm packing" : `Show whole closet (${otherOpts.length} more)`}
+              </button>
+              {showAll && <p className="tw-m-0 tw-text-center tw-text-xs tw-text-stone-500">Choosing a piece you didn&apos;t pick adds it to what you&apos;re packing.</p>}
+            </div>
+          )}
 
           <div className="tw-space-y-2">
             {slot === 'accessory' && options.length > 0 && (

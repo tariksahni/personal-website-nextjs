@@ -30,7 +30,7 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
   const [trips, setTrips] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-  const [mode, setMode] = useState({ view: 'list' }) // list | wizard { trip? } | trip { trip, autoPlan }
+  const [mode, setMode] = useState({ view: 'list' }) // list | wizard { trip? } | trip { trip, autoPlan, packChanged }
   const [deleting, setDeleting] = useState(null)
 
   const itemsById = useMemo(() => {
@@ -64,9 +64,9 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
   const scrollTop = () => {
     if (typeof window !== 'undefined') window.scrollTo(0, 0)
   }
-  const openTrip = (trip, autoPlan = false) => {
+  const openTrip = (trip, autoPlan = false, packChanged = false) => {
     rememberOpen(trip.id)
-    setMode({ view: 'trip', trip, autoPlan })
+    setMode({ view: 'trip', trip, autoPlan, packChanged })
     scrollTop()
   }
   const backToList = () => {
@@ -93,9 +93,11 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
     return (
       <TripWizard
         initialTrip={mode.trip || null}
+        items={items}
+        urls={urls}
         closetReady={closetReady}
         onCancel={() => (mode.trip ? openTrip(mode.trip) : backToList())}
-        onDone={(saved, { plan }) => openTrip(saved, plan)}
+        onDone={(saved, { plan, packChanged }) => openTrip(saved, plan, packChanged)}
       />
     )
   }
@@ -106,6 +108,7 @@ export default function TripsTab({ items, urls, itemsLoading, onGoToMe }) {
         key={`${mode.trip.id}-${mode.trip.updatedAt || ''}`}
         initialTrip={mode.trip}
         autoPlan={mode.autoPlan}
+        offerReplan={!!mode.packChanged}
         items={items}
         itemsById={itemsById}
         urls={urls}
